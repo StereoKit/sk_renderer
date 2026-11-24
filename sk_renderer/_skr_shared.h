@@ -18,6 +18,27 @@ void* _skr_calloc (size_t count, size_t size);
 void* _skr_realloc(void* ptr, size_t size);
 void  _skr_free   (void* ptr);
 
+// Both backends size their descriptor arrays from these; 16 is Vulkan's guaranteed per-stage minimum
+#define _SKR_SHADER_MAX_BUFFERS 16
+#define _SKR_SHADER_MAX_IMAGES  16
+
+static inline bool _skr_register_is_buffer(skr_register_ type) {
+	return type == skr_register_constant || type == skr_register_read_buffer || type == skr_register_readwrite;
+}
+
+// One descriptor per bind, so this bounds every backend's binding and write arrays
+static inline bool _skr_shader_binds_fit(const sksc_shader_meta_t* meta) {
+	uint32_t buffers = 0;
+	uint32_t images  = 0;
+	for (uint32_t i = 0; i < meta->buffer_count;   i++) { if (_skr_register_is_buffer((skr_register_)meta->buffers  [i].bind.register_type)) buffers++; else images++; }
+	for (uint32_t i = 0; i < meta->resource_count; i++) { if (_skr_register_is_buffer((skr_register_)meta->resources[i].bind.register_type)) buffers++; else images++; }
+	if (buffers <= _SKR_SHADER_MAX_BUFFERS && images <= _SKR_SHADER_MAX_IMAGES) return true;
+
+	skr_log(skr_log_critical, "Shader '%s' binds %u buffers and %u textures, the limit is %d of each",
+		meta->name, buffers, images, _SKR_SHADER_MAX_BUFFERS);
+	return false;
+}
+
 // A Texture2DArray slot, which cubes and plain 2D textures fill through their 2D array view
 static inline bool _skr_resource_is_2d_array(const sksc_shader_resource_t* res) {
 	return res->bind.register_type == skr_register_texture

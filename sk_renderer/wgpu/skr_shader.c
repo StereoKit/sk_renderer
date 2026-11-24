@@ -70,6 +70,10 @@ skr_err_ skr_shader_create(const void* shader_data, uint32_t data_size, skr_shad
 		sksc_shader_file_destroy(&file);
 		return skr_err_unsupported;
 	}
+	if (!_skr_shader_binds_fit(&file.meta)) {
+		sksc_shader_file_destroy(&file);
+		return skr_err_unsupported;
+	}
 
 	// If a container does carry another language, a stage missing from WGSL was
 	// skipped at compile time (a construct WGSL can't express, like a vertex

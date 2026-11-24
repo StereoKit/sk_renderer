@@ -84,7 +84,7 @@ skr_err_ skr_compute_create(const skr_shader_t* shader, skr_compute_info_t info,
 	// zero offsets, and a compute $Global at b0 collides with material_slot, so
 	// _skr_shader_make_layout would silently make it dynamic.
 	if (shader->meta.buffer_count > 0 || shader->meta.resource_count > 0) {
-		VkDescriptorSetLayoutBinding bindings[32];
+		VkDescriptorSetLayoutBinding bindings[_SKR_DESC_WRITES_MAX];
 		uint32_t binding_count = 0;
 
 		// Add buffer bindings

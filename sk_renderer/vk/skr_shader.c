@@ -102,6 +102,10 @@ skr_err_ skr_shader_create(const void* shader_data, uint32_t data_size, skr_shad
 		sksc_shader_file_destroy(&file);
 		return skr_err_unsupported;
 	}
+	if (!_skr_shader_binds_fit(&file.meta)) {
+		sksc_shader_file_destroy(&file);
+		return skr_err_unsupported;
+	}
 
 	// Device-support gate, before any VkShaderModule exists: a shader whose
 	// declared requirements (meta features, pinned subgroup size) this device
@@ -371,7 +375,7 @@ VkDescriptorSetLayout _skr_shader_make_layout(VkDevice device, bool has_push_des
 		return VK_NULL_HANDLE;
 	}
 
-	VkDescriptorSetLayoutBinding bindings[32];
+	VkDescriptorSetLayoutBinding bindings[_SKR_DESC_WRITES_MAX];
 	uint32_t                     binding_count = 0;
 
 	// Without push descriptors the bump-buffer slots are dynamic, so a cached

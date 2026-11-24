@@ -290,7 +290,7 @@ void _skr_desc_writes_begin(_skr_desc_writes_t* out_writes, int32_t material_idx
 // Every buffer descriptor goes through here, so the layout's choice of dynamic
 // vs plain is honored no matter which caller supplies the buffer
 void _skr_write_buffer(_skr_desc_writes_t* ref_writes, uint32_t binding, bool storage, VkBuffer buffer, uint64_t uid, uint32_t offset, uint32_t range) {
-	if (ref_writes->write_ct >= _SKR_DESC_WRITES_MAX || ref_writes->buffer_ct >= _SKR_DESC_INFOS_MAX) return;
+	if (ref_writes->write_ct >= _SKR_DESC_WRITES_MAX || ref_writes->buffer_ct >= _SKR_SHADER_MAX_BUFFERS) return;
 	assert((buffer == VK_NULL_HANDLE || uid != 0) && "Buffer without an identity, see _skr_uid_new");
 
 	// A dynamic binding keeps the buffer at offset 0 in the set and takes the
@@ -322,7 +322,7 @@ void _skr_write_buffer(_skr_desc_writes_t* ref_writes, uint32_t binding, bool st
 }
 
 void _skr_write_image(_skr_desc_writes_t* ref_writes, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view, uint64_t uid, VkImageLayout layout) {
-	if (ref_writes->write_ct >= _SKR_DESC_WRITES_MAX || ref_writes->image_ct >= _SKR_DESC_INFOS_MAX) return;
+	if (ref_writes->write_ct >= _SKR_DESC_WRITES_MAX || ref_writes->image_ct >= _SKR_SHADER_MAX_IMAGES) return;
 	assert((view == VK_NULL_HANDLE || uid != 0) && "View without an identity, see _skr_uid_new");
 
 	ref_writes->image_infos[ref_writes->image_ct] = (VkDescriptorImageInfo){

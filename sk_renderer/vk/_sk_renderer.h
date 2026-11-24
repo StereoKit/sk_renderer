@@ -169,13 +169,12 @@ typedef struct {
 
 // Everything one bind needs: the writes, the infos they point at, and the
 // dynamic offsets the draw supplies
-#define _SKR_DESC_WRITES_MAX 32
-#define _SKR_DESC_INFOS_MAX  16
+#define _SKR_DESC_WRITES_MAX (_SKR_SHADER_MAX_BUFFERS + _SKR_SHADER_MAX_IMAGES)
 typedef struct {
 	VkWriteDescriptorSet   writes      [_SKR_DESC_WRITES_MAX];
 	uint64_t               uids        [_SKR_DESC_WRITES_MAX]; // what each write points at, for the set cache
-	VkDescriptorBufferInfo buffer_infos[_SKR_DESC_INFOS_MAX];
-	VkDescriptorImageInfo  image_infos [_SKR_DESC_INFOS_MAX];
+	VkDescriptorBufferInfo buffer_infos[_SKR_SHADER_MAX_BUFFERS];
+	VkDescriptorImageInfo  image_infos [_SKR_SHADER_MAX_IMAGES];
 	uint32_t               write_ct;
 	uint32_t               buffer_ct;
 	uint32_t               image_ct;
