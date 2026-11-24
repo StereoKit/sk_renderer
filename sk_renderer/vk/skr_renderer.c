@@ -678,7 +678,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 			_skr_barrier_batch_add(&batch, ctx.cmd, to,
 				_skr_tex_attachment_layout(to),
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+				VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
 		_skr_barrier_batch_flush(&batch, ctx.cmd);
 	}

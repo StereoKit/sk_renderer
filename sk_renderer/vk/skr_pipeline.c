@@ -724,6 +724,13 @@ typedef enum {
 	_skr_first_output,       // caller's final output, may carry depth
 } _skr_first_;
 
+// A LOAD reads the attachment, so prior writes must be made visible to it
+static VkAccessFlags _skr_color_load_access(VkAttachmentLoadOp load_op) {
+	return load_op == VK_ATTACHMENT_LOAD_OP_LOAD
+		? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+		: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+}
+
 static const struct {
 	VkPipelineStageFlags src_stage, dst_stage;
 	VkAccessFlags        src_access, dst_access;
@@ -1095,7 +1102,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 		.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 		.dstStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		.dstAccessMask = _skr_color_load_access(key->color_load_op),
 	};
 	// External → subpass 0: depth. With no later subpass reading depth its store
 	// lands at the subpass 0 boundary, WAW against the next frame's loadOp.
@@ -1409,7 +1416,7 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		// The transition/loadOp write is WAW against the prior frame's storeOp on
 		// the same image, so this needs a memory dependency, not just execution.
 		.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		.dstAccessMask = _skr_color_load_access(key->color_load_op),
 	};
 	dependencies[dep_count++] = (VkSubpassDependency){
 		.srcSubpass    = VK_SUBPASS_EXTERNAL,
