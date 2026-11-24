@@ -441,7 +441,7 @@ static bool _skr_compute_record(const skr_compute_t* compute, const skr_material
 		const skr_material_bind_t *res = &binds[i];
 		skr_tex_t*                 tex = (skr_tex_t*)_skr_bind_tex(globals, res);
 		if      (res->bind.register_type == skr_register_readwrite_tex && tex) {_skr_tex_transition_for_storage    (cmd, tex); }
-		else if (res->bind.register_type == skr_register_texture       && tex) {_skr_tex_transition_for_shader_read(cmd, tex, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); }
+		else if (res->bind.register_type == skr_register_texture       && tex) {_skr_tex_transition_for_shader_read(cmd, tex); }
 	}
 
 	if (opt_indirect) {

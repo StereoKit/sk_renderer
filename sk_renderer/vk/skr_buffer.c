@@ -122,14 +122,14 @@ static skr_err_ _skr_buffer_create(const void* opt_data, uint32_t size, skr_buff
 	}
 	if (type & skr_buffer_type_constant) {
 		dst_access |= VK_ACCESS_UNIFORM_READ_BIT;
-		dst_stage  |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		dst_stage  |= _SKR_SHADER_STAGES;
 	}
 	if (type & skr_buffer_type_storage) {
 		// SHADER_WRITE covers the WAW against a compute pass that writes the
 		// buffer on its first dispatch. Storage buffers also double as
 		// indirect args (skr_compute_execute_indirect), so cover that read.
 		dst_access |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-		dst_stage  |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+		dst_stage  |= _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
 	}
 	if (dst_stage == 0) {
 		// A skr_buffer_type_ with no mapping above. Fail loud in debug, and
@@ -332,10 +332,8 @@ skr_err_ skr_buffer_readback(const skr_buffer_t* buffer, skr_buffer_readback_t* 
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
-	VkPipelineStageFlags shader_stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-
 	// Order the copy after shader writes and the initial-data upload
-	vkCmdPipelineBarrier(ctx.cmd, shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &(VkBufferMemoryBarrier){
+	vkCmdPipelineBarrier(ctx.cmd, _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &(VkBufferMemoryBarrier){
 		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
 		.srcAccessMask       = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
 		.dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT,
@@ -349,7 +347,7 @@ skr_err_ skr_buffer_readback(const skr_buffer_t* buffer, skr_buffer_readback_t* 
 	vkCmdCopyBuffer(ctx.cmd, buffer->buffer, staging_buffer, 1, &(VkBufferCopy){ .size = buffer->size });
 
 	// And later shader writes after the copy (WAR with the next dispatch)
-	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, shader_stages, 0, 0, NULL, 1, &(VkBufferMemoryBarrier){
+	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES, 0, 0, NULL, 1, &(VkBufferMemoryBarrier){
 		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
 		.srcAccessMask       = VK_ACCESS_TRANSFER_READ_BIT,
 		.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,

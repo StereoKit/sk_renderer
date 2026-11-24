@@ -318,8 +318,8 @@ void _skr_tex_barrier(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkPipelineStageFl
 }
 
 // Specialized: Transition for shader read (most common case)
-void _skr_tex_transition_for_shader_read(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkPipelineStageFlags dst_stage) {
-	_skr_tex_transition(cmd, ref_tex, _skr_tex_sample_layout(ref_tex), dst_stage, VK_ACCESS_SHADER_READ_BIT);
+void _skr_tex_transition_for_shader_read(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
+	_skr_tex_transition(cmd, ref_tex, _skr_tex_sample_layout(ref_tex), _SKR_SHADER_STAGES, VK_ACCESS_SHADER_READ_BIT);
 }
 
 // Specialized: Transition for storage image (compute RWTexture). Routes through
@@ -576,12 +576,7 @@ static skr_err_ _skr_tex_upload_data(skr_tex_t* ref_tex, const skr_tex_data_t* d
 	vkCmdCopyBufferToImage(ctx.cmd, staging.buffer, ref_tex->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, data->mip_count, regions);
 
-	// Transition to shader read
-	VkPipelineStageFlags shader_stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-	if (ref_tex->flags & skr_tex_flags_compute) {
-		shader_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-	}
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex, shader_stages);
+	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
 
 	_skr_staging_retire(staging);
 	_skr_cmd_release(ctx.cmd);
@@ -789,7 +784,7 @@ static skr_err_ _skr_tex_create_yuv(skr_tex_fmt_ format, skr_tex_sampler_t sampl
 			_skr_transition_image_layout(ctx.cmd, out_tex->image, VK_IMAGE_ASPECT_COLOR_BIT,
 				0, 1, 1,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
 			out_tex->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1106,7 +1101,7 @@ skr_err_ skr_tex_create(skr_tex_fmt_ format, skr_tex_flags_ flags, skr_tex_sampl
 		if (zero) _skr_tex_zero(ctx.cmd, out_tex);
 		// Use automatic transition system - handles storage vs regular textures
 		if (out_tex->flags & skr_tex_flags_compute) { _skr_tex_transition_for_storage    (ctx.cmd, out_tex); }
-		else                                        { _skr_tex_transition_for_shader_read(ctx.cmd, out_tex, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT); }
+		else                                        { _skr_tex_transition_for_shader_read(ctx.cmd, out_tex); }
 		_skr_cmd_release(ctx.cmd);
 	}
 
@@ -1368,11 +1363,7 @@ skr_err_ skr_tex_set_buffer(skr_tex_t* ref_tex, const skr_buffer_t* buffer, uint
 	vkCmdCopyBufferToImage(ctx.cmd, buffer->buffer, ref_tex->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mip_count, regions);
 
-	VkPipelineStageFlags shader_stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-	if (ref_tex->flags & skr_tex_flags_compute) {
-		shader_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-	}
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex, shader_stages);
+	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
 
 	_skr_cmd_release(ctx.cmd);
 	_skr_free(regions);
@@ -1411,7 +1402,7 @@ static void _skr_tex_safe_transition_all_mips(skr_tex_t* ref_tex) {
 		0, ref_tex->mip_levels, ref_tex->layer_count,
 		VK_IMAGE_LAYOUT_UNDEFINED, final_layout,
 		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		_SKR_SHADER_STAGES,
 		0, VK_ACCESS_SHADER_READ_BIT);
 	_skr_tex_transition_notify_layout(ref_tex, final_layout);
 	_skr_cmd_release(ctx.cmd);
@@ -1562,7 +1553,7 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 	}
 
 	// Transition back to shader read layout (automatic system handles this)
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
 
 	_skr_cmd_release(ctx.cmd);
 }
@@ -1868,14 +1859,14 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 		};
 		vkCmdPipelineBarrier(ctx.cmd,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			last ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			last ? _SKR_SHADER_STAGES : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			0, 0, NULL, 0, NULL, 1, &barrier);
 	}
 
 	// The image is uniformly in GENERAL now. For compute-flagged textures
 	// that IS the canonical sample layout; for anything else this moves it.
 	_skr_tex_transition_notify_layout(ref_tex, VK_IMAGE_LAYOUT_GENERAL);
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
 
 	_skr_cmd_release(ctx.cmd);
 	skr_buffer_destroy(&params_buffer);
@@ -2235,7 +2226,7 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 			.image               = ref_tex->image,
 			.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 1, (uint32_t)(mip_levels - 1), 0, ref_tex->layer_count },
 		};
-		vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &final_barrier);
+		vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES, 0, 0, NULL, 0, NULL, 1, &final_barrier);
 	}
 
 	// Tracked layout now reflects the whole image in SHADER_READ_ONLY_OPTIMAL.
@@ -2243,7 +2234,7 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 	// canonical sample layout). No-ops for regular sampled textures since
 	// current_layout already equals _skr_tex_sample_layout(ref_tex).
 	_skr_tex_transition_notify_layout(ref_tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
 
 	_skr_scratch_release(scratch);
 	_skr_cmd_release    (ctx.cmd);
@@ -3547,8 +3538,8 @@ skr_err_ skr_tex_copy(const skr_tex_t* src, skr_tex_t* dst,
 	}
 
 	// Transition both back to shader-readable layouts
-	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)src, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-	_skr_tex_transition_for_shader_read(ctx.cmd, dst, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)src);
+	_skr_tex_transition_for_shader_read(ctx.cmd, dst);
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -3641,8 +3632,8 @@ skr_err_ skr_tex_create_copy(const skr_tex_t* src, skr_tex_fmt_ format, skr_tex_
 	}
 
 	// Transition both back to shader-readable layouts
-	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)src, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-	_skr_tex_transition_for_shader_read(ctx.cmd, out_tex, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)src);
+	_skr_tex_transition_for_shader_read(ctx.cmd, out_tex);
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -3734,7 +3725,7 @@ skr_err_ skr_tex_readback(const skr_tex_t* tex, uint32_t mip_level, uint32_t arr
 	vkCmdCopyImageToBuffer(ctx.cmd, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging_buffer, 1, &copy_region);
 
 	// Transition texture back to shader-readable
-	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)tex, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)tex);
 
 	// Get future before releasing command buffer
 	skr_future_t future = skr_future_get();

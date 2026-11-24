@@ -205,7 +205,7 @@ static void _skr_flush_texture_transitions(VkCommandBuffer cmd) {
 		} else {  // shader_read
 			// _skr_barrier_batch_add skips if already in target layout
 			_skr_barrier_batch_add(&batch, cmd, tex, _skr_tex_sample_layout(tex),
-				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				_SKR_SHADER_STAGES,
 				VK_ACCESS_SHADER_READ_BIT);
 		}
 	}
@@ -667,7 +667,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 			skr_material_bind_t* res = &mat_binds[meta->buffer_count + i];
 			if (res->texture) {
 				_skr_barrier_batch_add(&batch, ctx.cmd, res->texture, _skr_tex_sample_layout(res->texture),
-					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+					_SKR_SHADER_STAGES, VK_ACCESS_SHADER_READ_BIT);
 			}
 		}
 
