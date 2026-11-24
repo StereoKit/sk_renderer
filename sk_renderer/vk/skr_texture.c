@@ -3724,6 +3724,9 @@ skr_err_ skr_tex_readback(const skr_tex_t* tex, uint32_t mip_level, uint32_t arr
 
 	vkCmdCopyImageToBuffer(ctx.cmd, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging_buffer, 1, &copy_region);
 
+	VkBufferMemoryBarrier host_barrier = _skr_readback_host_barrier(staging_buffer, data_size);
+	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host_barrier, 0, NULL);
+
 	// Transition texture back to shader-readable
 	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)tex);
 

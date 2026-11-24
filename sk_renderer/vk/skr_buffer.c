@@ -307,6 +307,20 @@ uint32_t skr_buffer_get_size(const skr_buffer_t* buffer) {
 	return buffer ? buffer->size : 0;
 }
 
+// A fence wait alone doesn't make device writes visible to the host
+VkBufferMemoryBarrier _skr_readback_host_barrier(VkBuffer staging, VkDeviceSize size) {
+	return (VkBufferMemoryBarrier){
+		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+		.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstAccessMask       = VK_ACCESS_HOST_READ_BIT,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.buffer              = staging,
+		.offset              = 0,
+		.size                = size,
+	};
+}
+
 // Internal state for readback: the host-visible staging snapshot
 typedef struct _skr_buffer_readback_internal_t {
 	VkBuffer   staging_buffer;
@@ -346,17 +360,22 @@ skr_err_ skr_buffer_readback(const skr_buffer_t* buffer, skr_buffer_readback_t* 
 
 	vkCmdCopyBuffer(ctx.cmd, buffer->buffer, staging_buffer, 1, &(VkBufferCopy){ .size = buffer->size });
 
-	// And later shader writes after the copy (WAR with the next dispatch)
-	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES, 0, 0, NULL, 1, &(VkBufferMemoryBarrier){
-		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-		.srcAccessMask       = VK_ACCESS_TRANSFER_READ_BIT,
-		.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		.buffer              = buffer->buffer,
-		.offset              = 0,
-		.size                = buffer->size,
-	}, 0, NULL);
+	// Later shader writes after the copy (WAR with the next dispatch), and the
+	// copied bytes visible to the host once the fence signals
+	VkBufferMemoryBarrier after_copy[2] = {
+		{
+			.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+			.srcAccessMask       = VK_ACCESS_TRANSFER_READ_BIT,
+			.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.buffer              = buffer->buffer,
+			.offset              = 0,
+			.size                = buffer->size,
+		},
+		_skr_readback_host_barrier(staging_buffer, buffer->size),
+	};
+	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 2, after_copy, 0, NULL);
 
 	// Future before release, matching skr_tex_readback: release submits this
 	// command buffer when the readback isn't nested inside a larger batch

@@ -487,6 +487,7 @@ bool                  _skr_mem_has_lazy                     (void);
 uint32_t              _skr_mem_find_type                    (uint32_t type_bits, _skr_mem_usage_ usage); // For imports, which allocate their own; UINT32_MAX when none fits
 skr_err_              _skr_buffer_create_vk                 (VkDeviceSize size, VkBufferUsageFlags usage, _skr_mem_usage_ mem_usage, skr_mem_category_ category, VkBuffer* out_buffer, _skr_mem_t* out_mem, void** opt_out_mapped);
 void                  _skr_buffer_destroy_vk                (VkBuffer buffer, _skr_mem_t mem); // Shared destroy, once no submission reads it
+VkBufferMemoryBarrier _skr_readback_host_barrier            (VkBuffer staging, VkDeviceSize size); // dst stage HOST
 
 // Render list sorting
 void                  _skr_render_list_sort                 (skr_render_list_t* ref_list);
