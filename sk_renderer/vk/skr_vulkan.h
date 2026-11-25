@@ -104,6 +104,7 @@ typedef struct skr_tex_t {
 	// no-op transitions. Not consulted for descriptor writes (those derive
 	// from _skr_tex_sample_layout) or renderpass attachment layouts.
 	VkImageLayout          current_layout;       // Current image layout (tracked automatically)
+	VkImageLayout          rest_layout;          // Every operation leaves the image here; fixed at creation, see _skr_tex_rest_layout
 	uint32_t               current_queue_family; // Current queue family owner
 	bool                   first_use;            // True until first transition (allows UNDEFINED optimization)
 	bool                   is_transient_discard; // True for non-readable depth/MSAA (always use UNDEFINED)

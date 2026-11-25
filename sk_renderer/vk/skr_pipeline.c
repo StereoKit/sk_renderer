@@ -762,6 +762,14 @@ typedef enum {
 	_skr_first_output,       // caller's final output, may carry depth
 } _skr_first_;
 
+// An attachment resting where shaders read it may still be read by earlier
+// work, so the pass's first write (its layout transition) waits on those stages
+static VkPipelineStageFlags _skr_rest_read_stages(VkImageLayout rest) {
+	return rest == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || rest == VK_IMAGE_LAYOUT_GENERAL || rest == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+		? _SKR_SHADER_STAGES
+		: 0;
+}
+
 static VkAttachmentLoadOp _skr_depth_load_op(const skr_pipeline_renderpass_key_t* key, bool stencil) {
 	return key->flags & (stencil ? skr_rp_flag_stencil_load : skr_rp_flag_depth_load)
 		? VK_ATTACHMENT_LOAD_OP_LOAD
@@ -809,6 +817,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 	bool use_msaa      = key->samples > VK_SAMPLE_COUNT_1_BIT && key->resolve_format != VK_FORMAT_UNDEFINED;
 	bool has_color     = key->color_format != VK_FORMAT_UNDEFINED;
 	bool has_depth     = key->depth_format != VK_FORMAT_UNDEFINED;
+	VkImageLayout scene_final = key->final_scene_layout ? key->final_scene_layout : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	bool reads_depth   = (key->flags & skr_rp_flag_postfx_reads_depth)  && has_depth;
 	bool resolve_reads = (key->flags & skr_rp_flag_resolve_reads_depth) && has_depth;
 	// MS-declared postfx depth reads the MSAA attachment directly, so no
@@ -855,8 +864,8 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.storeOp        = discard_op, // postfx reads via input attachment, no need to store
 			.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-			.initialLayout  = (key->color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-			.finalLayout    = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			.initialLayout  = key->color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD ? scene_final : VK_IMAGE_LAYOUT_UNDEFINED,
+			.finalLayout    = scene_final,
 		};
 	}
 
@@ -878,7 +887,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED,
 			// Matches its last use as a postfx input. Any mismatch makes
 			// EndRenderPass transition it again, conflicting with its own store.
-			.finalLayout    = (!resolve_is_final && key->postfx_count > 0)
+			.finalLayout    = key->final_resolve_layout ? key->final_resolve_layout : (!resolve_is_final && key->postfx_count > 0)
 				? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 				: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		};
@@ -897,9 +906,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.storeOp        = depth_store,
 			.stencilLoadOp  = has_stencil ? _skr_depth_load_op(key, true) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = has_stencil ? depth_store                 : discard_op,
-			.initialLayout  = key->depth_store_op == VK_ATTACHMENT_STORE_OP_STORE
-				? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL  // Readable depth: explicitly transitioned before render pass
-				: VK_IMAGE_LAYOUT_UNDEFINED,                        // Transient discard: loadOp=CLEAR handles it
+			.initialLayout  = key->flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load) ? depth_final : VK_IMAGE_LAYOUT_UNDEFINED,
 			.finalLayout    = depth_final,
 		};
 	}
@@ -1149,7 +1156,8 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 		.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 		.srcSubpass    = VK_SUBPASS_EXTERNAL,
 		.dstSubpass    = 0,
-		.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | _skr_rest_read_stages(scene_final)
+		               | (use_msaa ? _skr_rest_read_stages(key->final_resolve_layout) : 0),
 		.dstStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 		.dstAccessMask = _skr_color_load_access(key->color_load_op),
@@ -1161,7 +1169,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 			.srcSubpass    = VK_SUBPASS_EXTERNAL,
 			.dstSubpass    = 0,
-			.srcStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+			.srcStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | _skr_rest_read_stages(depth_final),
 			.dstStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 			.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 			.dstAccessMask = _skr_depth_load_access(key),
@@ -1190,7 +1198,8 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 			.srcSubpass    = VK_SUBPASS_EXTERNAL,
 			.dstSubpass    = sp,
-			.srcStageMask  = _skr_first_use_dep[sp_first[sp]].src_stage,
+			.srcStageMask  = _skr_first_use_dep[sp_first[sp]].src_stage | (sp_first[sp] == _skr_first_output ? _skr_rest_read_stages(final_output_layout)
+			               : sp_first[sp] == _skr_first_resolve ? _skr_rest_read_stages(key->final_resolve_layout) : 0),
 			.dstStageMask  = _skr_first_use_dep[sp_first[sp]].dst_stage,
 			.srcAccessMask = _skr_first_use_dep[sp_first[sp]].src_access,
 			.dstAccessMask = _skr_first_use_dep[sp_first[sp]].dst_access,
@@ -1364,14 +1373,14 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 
 	bool use_msaa  = key->samples > VK_SAMPLE_COUNT_1_BIT && key->resolve_format != VK_FORMAT_UNDEFINED;
 	bool has_color = key->color_format != VK_FORMAT_UNDEFINED;
+	VkImageLayout color_final   = key->final_color_layout   ? key->final_color_layout   : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	VkImageLayout resolve_final = key->final_resolve_layout ? key->final_resolve_layout : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
 	// Color attachment (MSAA if samples > 1) - only if we have a color format
 	VkAttachmentReference2 color_ref = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
 	if (has_color) {
-		// When loading previous contents, initialLayout must match the current layout
-		VkImageLayout color_initial = (key->color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
-			? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-			: VK_IMAGE_LAYOUT_UNDEFINED;
+		// Attachments come in from their resting layout and go back to it
+		VkImageLayout color_initial = key->color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD ? color_final : VK_IMAGE_LAYOUT_UNDEFINED;
 		attachments[attachment_count] = (VkAttachmentDescription2){
 			.sType          = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
 			.format         = key->color_format,
@@ -1381,7 +1390,7 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 			.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			.initialLayout  = color_initial,
-			.finalLayout    = key->final_color_layout ? key->final_color_layout : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			.finalLayout    = color_final,
 		};
 
 		color_ref.attachment = attachment_count;
@@ -1401,7 +1410,7 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 			.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			.initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED,
-			.finalLayout    = key->final_resolve_layout ? key->final_resolve_layout : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			.finalLayout    = resolve_final,
 		};
 		resolve_ref.attachment = attachment_count;
 		resolve_ref.layout     = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1423,9 +1432,7 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 			.storeOp        = key->depth_store_op,  // Use the store op from the key (based on readable flag)
 			.stencilLoadOp  = has_stencil ? _skr_depth_load_op(key, true) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = has_stencil ? key->depth_store_op         : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-			.initialLayout  = key->depth_store_op == VK_ATTACHMENT_STORE_OP_STORE
-				? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL  // Readable depth: explicitly transitioned before render pass
-				: VK_IMAGE_LAYOUT_UNDEFINED,                        // Transient discard: never explicitly transitioned, loadOp=CLEAR handles it
+			.initialLayout  = key->flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load) ? depth_final : VK_IMAGE_LAYOUT_UNDEFINED,
 			.finalLayout    = depth_final,
 		};
 
@@ -1460,7 +1467,7 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 		.srcSubpass    = VK_SUBPASS_EXTERNAL,
 		.dstSubpass    = 0,
-		.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | _skr_rest_read_stages(color_final) | (use_msaa ? _skr_rest_read_stages(resolve_final) : 0),
 		.dstStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		// The transition/loadOp write is WAW against the prior frame's storeOp on
 		// the same image, so this needs a memory dependency, not just execution.
@@ -1471,7 +1478,7 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 		.srcSubpass    = VK_SUBPASS_EXTERNAL,
 		.dstSubpass    = 0,
-		.srcStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		.srcStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | _skr_rest_read_stages(depth_final),
 		.dstStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 		.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 		.dstAccessMask = _skr_depth_load_access(key),
@@ -1480,8 +1487,6 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	// When finalLayout differs from the in-pass layout, the render pass performs
 	// an implicit transition. Add subpass→EXTERNAL dependency to ensure writes
 	// complete before downstream shader reads. This is free on tile-based GPUs.
-	VkImageLayout color_final   = key->final_color_layout   ? key->final_color_layout   : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	VkImageLayout resolve_final = key->final_resolve_layout  ? key->final_resolve_layout  : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	if ((has_color && color_final != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
 	    (use_msaa  && resolve_final != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)) {
 		dependencies[dep_count++] = (VkSubpassDependency2){

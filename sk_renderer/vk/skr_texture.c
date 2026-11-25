@@ -213,6 +213,7 @@ static const char* _layout_to_string(VkImageLayout layout) {
 		default: return "UNKNOWN";
 	}
 }
+
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -227,6 +228,14 @@ VkImageLayout _skr_tex_sample_layout(const skr_tex_t* tex) {
 	if (tex->flags & skr_tex_flags_compute)             return VK_IMAGE_LAYOUT_GENERAL;
 	if (tex->aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)   return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 	return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+// Where an image waits between operations. Sampled images rest ready to sample
+// and attachment-only images ready to render, so most passes need no barrier.
+VkImageLayout _skr_tex_rest_layout(const skr_tex_t* tex) {
+	if (tex->flags & (skr_tex_flags_readable | skr_tex_flags_compute)) return _skr_tex_sample_layout(tex);
+	if (tex->flags & skr_tex_flags_writeable)                          return _skr_tex_attachment_layout(tex);
+	return _skr_tex_sample_layout(tex);
 }
 
 // Canonical attachment layout for a texture used as a render-pass attachment.
@@ -700,6 +709,7 @@ static skr_err_ _skr_tex_create_yuv(skr_tex_fmt_ format, skr_tex_sampler_t sampl
 	out_tex->layer_count       = 1;
 	out_tex->aspect_mask       = VK_IMAGE_ASPECT_COLOR_BIT;
 	out_tex->current_layout    = VK_IMAGE_LAYOUT_UNDEFINED;
+	out_tex->rest_layout        = _skr_tex_rest_layout(out_tex);
 	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
 	out_tex->first_use         = true;
 	out_tex->ycbcr_conversion  = ycbcr_conversion;
@@ -1078,6 +1088,7 @@ skr_err_ skr_tex_create(skr_tex_fmt_ format, skr_tex_flags_ flags, skr_tex_sampl
 	// This must happen before _skr_tex_upload_data or _skr_tex_transition calls
 	// since those functions update current_layout
 	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
+	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
 	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
 	out_tex->first_use            = true;
 	// Transient discard optimization for non-readable depth/MSAA/in-tile (tile GPU optimization)
@@ -1185,6 +1196,7 @@ skr_err_ _skr_tex_create_scratch(const skr_tex_t* template_src, skr_tex_t* out_t
 	}
 
 	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
+	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
 	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
 	out_tex->first_use            = true;
 
@@ -2659,6 +2671,7 @@ skr_err_ skr_tex_create_external_vk(skr_tex_external_info_t info, skr_tex_t* out
 
 	// Layout tracking
 	out_tex->current_layout       = info.current_layout;
+	out_tex->rest_layout         = info.current_layout != VK_IMAGE_LAYOUT_UNDEFINED ? info.current_layout : _skr_tex_rest_layout(out_tex);
 	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
 	out_tex->first_use            = false;
 	out_tex->is_transient_discard = false;
@@ -2731,6 +2744,7 @@ skr_err_ skr_tex_update_external(skr_tex_t* ref_tex, skr_tex_external_update_t u
 
 	// Update layout tracking
 	ref_tex->current_layout = update.current_layout;
+	ref_tex->rest_layout    = update.current_layout != VK_IMAGE_LAYOUT_UNDEFINED ? update.current_layout : _skr_tex_rest_layout(ref_tex);
 	ref_tex->first_use      = false;
 
 	return skr_err_success;
@@ -2939,6 +2953,7 @@ skr_err_ skr_tex_create_external_gl(skr_tex_external_gl_info_t info, skr_tex_t* 
 
 	// Layout tracking
 	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
+	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
 	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
 	out_tex->first_use            = true;
 	out_tex->is_transient_discard = false;
@@ -3155,6 +3170,7 @@ skr_err_ skr_tex_create_external_dma(skr_tex_external_dma_info_t info, skr_tex_t
 
 	// Layout tracking
 	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
+	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
 	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
 	out_tex->first_use            = true;
 	out_tex->is_transient_discard = false;
@@ -3415,6 +3431,7 @@ skr_err_ skr_tex_create_external_ahb(skr_tex_external_ahb_info_t info, skr_tex_t
 
 	// Layout tracking
 	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
+	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
 	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
 	out_tex->first_use            = true;
 	out_tex->is_transient_discard = false;

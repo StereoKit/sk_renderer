@@ -101,6 +101,7 @@ static bool _skr_transient_entry_create(_skr_transient_entry_t* e, VkFormat form
 	e->tex.aspect_mask         = aspect;
 	e->tex.usage               = usage;
 	e->tex.current_layout      = VK_IMAGE_LAYOUT_UNDEFINED;
+	e->tex.rest_layout         = _skr_tex_attachment_layout(&e->tex); // pass-internal, never sampled outside one
 	e->tex.is_transient_discard = true;
 	e->tex.bind_uid             = _skr_uid_new();
 

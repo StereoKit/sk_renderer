@@ -66,12 +66,13 @@ typedef struct {
 	VkImageLayout         final_color_layout;       // 0 or COLOR_ATTACHMENT_OPTIMAL = default; SHADER_READ_ONLY = readable
 	VkImageLayout         final_resolve_layout;     // 0 or COLOR_ATTACHMENT_OPTIMAL = default; SHADER_READ_ONLY = readable
 	VkImageLayout         final_depth_layout;       // 0 or DEPTH_STENCIL_ATTACHMENT_OPTIMAL = default; DEPTH_STENCIL_READ_ONLY = readable
+	VkImageLayout         final_scene_layout;       // Postfx passes: the geometry color when it's the caller's texture, 0 = attachment
 } skr_pipeline_renderpass_key_t;
 // The renderpass cache deduplicates by memcmp over this struct, so its layout
 // must have no padding holes — every byte a named field, single-byte fields in
 // groups of 4/8. The assert trips when a new field breaks that; re-pack (or add
 // explicit pad bytes) rather than letting uninitialized padding poison dedup.
-_Static_assert(sizeof(skr_pipeline_renderpass_key_t) == 56, "renderpass key must stay padding-free for memcmp dedup");
+_Static_assert(sizeof(skr_pipeline_renderpass_key_t) == 60, "renderpass key must stay padding-free for memcmp dedup");
 
 #define SKR_QUEUE_TYPE_COUNT    4   // graphics, present, transfer, video_decode
 #define skr_MAX_COMMAND_RING    8   // Number of command buffers per thread
@@ -522,6 +523,7 @@ void                  _skr_tex_transition_notify_layout     (      skr_tex_t* re
 bool                  _skr_tex_needs_transition             (const skr_tex_t*     tex, uint8_t type); // Check if texture needs transition for given type (0=shader_read, 1=storage)
 VkImageLayout         _skr_tex_sample_layout                (const skr_tex_t*     tex); // Canonical layout for sampling a sk_renderer-owned texture (matches descriptor imageLayout)
 const skr_tex_t*      _skr_tex_array_view_src               (const skr_tex_t*     tex);
+VkImageLayout         _skr_tex_rest_layout                  (const skr_tex_t*     tex); // Layout every operation leaves the image in, from its flags
 VkImageLayout         _skr_tex_attachment_layout            (const skr_tex_t*     tex); // Canonical layout for using a texture as a render-pass attachment (color vs depth, picked from aspect_mask)
 
 // vkDeviceWaitIdle with every queue mutex held; the plain call implicitly

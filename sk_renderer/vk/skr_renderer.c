@@ -335,12 +335,9 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 		.flags           = _skr_depth_load_flags(depth, clear),
 		.view_mask        = view_mask,
 		.correlation_mask = correlation_mask,
-		.final_color_layout   = (color && (color->flags & skr_tex_flags_readable))
-			? _skr_tex_sample_layout(color) : 0,
-		.final_resolve_layout = (opt_resolve && color && color->samples > VK_SAMPLE_COUNT_1_BIT && (opt_resolve->flags & skr_tex_flags_readable))
-			? _skr_tex_sample_layout(opt_resolve) : 0,
-		.final_depth_layout   = (depth && (depth->flags & skr_tex_flags_readable) && !(depth->samples > VK_SAMPLE_COUNT_1_BIT))
-			? _skr_tex_sample_layout(depth) : 0,
+		.final_color_layout   = color ? color->rest_layout : 0,
+		.final_resolve_layout = (opt_resolve && color && color->samples > VK_SAMPLE_COUNT_1_BIT) ? opt_resolve->rest_layout : 0,
+		.final_depth_layout   = depth ? depth->rest_layout : 0,
 	};
 	_skr_vk.current_renderpass_idx = _skr_pipeline_register_renderpass_unlocked(&rp_key);
 
@@ -357,21 +354,15 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 		_skr_barrier_batch_t batch;
 		_skr_barrier_batch_init(&batch);
 
-		// Transition depth texture to attachment layout if needed.
-		// Transient discard depth (non-readable) skips — the render pass handles it
-		// via initialLayout=UNDEFINED with LOAD_OP_CLEAR.
-		if (depth && (depth->flags & skr_tex_flags_writeable) && !depth->is_transient_discard) {
-			_skr_barrier_batch_add(&batch, cmd, depth,
-				_skr_tex_attachment_layout(depth),
+		// A loaded attachment's initialLayout is its rest layout. These are
+		// no-ops while every operation leaves images at rest.
+		if (depth && (rp_key.flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load))) {
+			_skr_barrier_batch_add(&batch, cmd, depth, depth->rest_layout,
 				VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
 				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
 		}
-
-		// When loading previous contents, transition color to attachment layout.
-		// Clear passes use initialLayout=UNDEFINED (no prior data needed).
 		if (color && rp_key.color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-			_skr_barrier_batch_add(&batch, cmd, color,
-				_skr_tex_attachment_layout(color),
+			_skr_barrier_batch_add(&batch, cmd, color, color->rest_layout,
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 				VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 		}
@@ -444,28 +435,10 @@ void skr_renderer_end_pass(void) {
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 	vkCmdEndRenderPass(cmd);
 
-	// Render pass finalLayout handles the transition to the sample layout for
-	// readable attachments (free on tilers via the subpass→EXTERNAL dependency).
-	// We just need to update the tracked layout to match what the render pass did.
-	// Mirrors the rp_key construction in skr_renderer_begin_pass.
-	if (_skr_vk.current_color_texture && (_skr_vk.current_color_texture->flags & skr_tex_flags_readable)) {
-		_skr_tex_transition_notify_layout(_skr_vk.current_color_texture, _skr_tex_sample_layout(_skr_vk.current_color_texture));
-	}
-
-	if (_skr_vk.current_depth_texture && (_skr_vk.current_depth_texture->flags & skr_tex_flags_readable)) {
-		// MSAA depth can't be resolved in vanilla Vulkan 1.1, so the rp_key
-		// leaves final_depth_layout = 0 (driver keeps it in attachment-optimal,
-		// which begin_pass already tracked). Only notify when we actually moved.
-		bool is_msaa_depth = _skr_vk.current_depth_texture->samples > VK_SAMPLE_COUNT_1_BIT &&
-		                     (_skr_vk.current_depth_texture->aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT);
-		if (!is_msaa_depth) {
-			_skr_tex_transition_notify_layout(_skr_vk.current_depth_texture, _skr_tex_sample_layout(_skr_vk.current_depth_texture));
-		}
-	}
-
-	if (_skr_vk.current_resolve_texture && (_skr_vk.current_resolve_texture->flags & skr_tex_flags_readable)) {
-		_skr_tex_transition_notify_layout(_skr_vk.current_resolve_texture, _skr_tex_sample_layout(_skr_vk.current_resolve_texture));
-	}
+	// Every attachment's finalLayout is its rest layout
+	skr_tex_t* attached[3] = { _skr_vk.current_color_texture, _skr_vk.current_depth_texture, _skr_vk.current_resolve_texture };
+	for (int32_t i = 0; i < 3; i++)
+		if (attached[i] && !attached[i]->is_transient_discard) _skr_tex_transition_notify_layout(attached[i], attached[i]->rest_layout);
 
 	_skr_vk.current_color_texture   = NULL;
 	_skr_vk.current_depth_texture   = NULL;
@@ -550,7 +523,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 		.samples            = to->samples,
 		.depth_store_op     = VK_ATTACHMENT_STORE_OP_DONT_CARE,  // No depth in blit
 		.color_load_op      = is_full_blit ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
-		.final_color_layout = (to->flags & skr_tex_flags_readable) ? _skr_tex_sample_layout(to) : 0,
+		.final_color_layout = to->rest_layout,
 	};
 	int32_t renderpass_idx = _skr_pipeline_register_renderpass_unlocked(&rp_key);
 	int32_t vert_idx       = _skr_pipeline_register_vertformat_unlocked((skr_vert_type_t){0});
@@ -598,10 +571,9 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 
 		// A full blit's render pass loads nothing, so its initialLayout is
 		// UNDEFINED and the external dependency does this transition itself.
-		// Only a partial blit needs the target already in attachment layout.
+		// A partial blit loads, so the target must be at rest.
 		if (!is_full_blit)
-			_skr_barrier_batch_add(&batch, ctx.cmd, to,
-				_skr_tex_attachment_layout(to),
+			_skr_barrier_batch_add(&batch, ctx.cmd, to, to->rest_layout,
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 				VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
@@ -724,10 +696,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 		vkCmdEndRenderPass(ctx.cmd);
 	}
 
-	// Render pass finalLayout handles the transition. Update tracking to match.
-	_skr_tex_transition_notify_layout(to, (to->flags & skr_tex_flags_readable)
-		? _skr_tex_sample_layout    (to)
-		: _skr_tex_attachment_layout(to));
+	_skr_tex_transition_notify_layout(to, to->rest_layout);
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -1216,6 +1185,11 @@ void skr_pass_submit(skr_pass_t* pass) {
 		if (tile_apron[1] > _skr_vk.max_tile_apron) tile_apron[1] = _skr_vk.max_tile_apron;
 	}
 
+	// Postfx needs the scene as an input attachment; a target that can't be
+	// one, or that is also the output, gets a pooled stand-in (acquired below)
+	skr_tex_t* scene_src          = use_msaa ? resolve : color;
+	bool       scene_is_transient = pass->postfx_count > 0 && scene_src && (scene_src == final_output || !(scene_src->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
+
 	// Build renderpass key for subpass 0 (geometry)
 	skr_pipeline_renderpass_key_t rp_key = {
 		.color_format        = has_color ? skr_tex_fmt_to_native(color->format) : VK_FORMAT_UNDEFINED,
@@ -1238,12 +1212,10 @@ void skr_pass_submit(skr_pass_t* pass) {
 		.subpass_index       = 0,
 		.postfx_count        = (uint8_t)pass->postfx_count,
 		.postfx_output_format = skr_tex_fmt_to_native(final_output->format),
-		.final_color_layout       = (final_output->flags & skr_tex_flags_readable)
-			? _skr_tex_sample_layout(final_output) : 0,
-		.final_resolve_layout     = (use_msaa && has_resolve && pass->postfx_count == 0 && (resolve->flags & skr_tex_flags_readable))
-			? _skr_tex_sample_layout(resolve) : 0,
-		.final_depth_layout       = (has_depth && (depth->flags & skr_tex_flags_readable) && !(depth->samples > VK_SAMPLE_COUNT_1_BIT))
-			? _skr_tex_sample_layout(depth) : 0,
+		.final_color_layout       = final_output->rest_layout,
+		.final_resolve_layout     = use_msaa && !scene_is_transient ? resolve->rest_layout : 0,
+		.final_depth_layout       = has_depth ? depth->rest_layout : 0,
+		.final_scene_layout       = !use_msaa && has_color && !scene_is_transient ? color->rest_layout : 0,
 	};
 
 	// Register geometry subpass
@@ -1318,17 +1290,14 @@ void skr_pass_submit(skr_pass_t* pass) {
 	// transient — the original target then only receives the final postfx
 	// write. Note this can't preserve previous target contents, so a LOAD
 	// color op renders over undefined data here.
-	if (pass->postfx_count > 0) {
-		skr_tex_t* scene_src = use_msaa ? resolve : color;
-		if (scene_src && (scene_src == final_output || !(scene_src->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))) {
-			scene_transient = _skr_transient_acquire(skr_tex_fmt_to_native(scene_src->format), (int32_t)render_width, (int32_t)render_height, view_count, false);
-			if (!scene_transient) {
-				skr_log(skr_log_critical, "skr_pass_submit: failed to acquire postfx scene target");
-				goto cleanup;
-			}
-			if (use_msaa) resolve = scene_transient;
-			else          color   = scene_transient;
+	if (scene_is_transient) {
+		scene_transient = _skr_transient_acquire(skr_tex_fmt_to_native(scene_src->format), (int32_t)render_width, (int32_t)render_height, view_count, false);
+		if (!scene_transient) {
+			skr_log(skr_log_critical, "skr_pass_submit: failed to acquire postfx scene target");
+			goto cleanup;
 		}
+		if (use_msaa) resolve = scene_transient;
+		else          color   = scene_transient;
 	}
 
 	// Build framebuffer with all attachments matching renderpass attachment order:
@@ -1355,15 +1324,13 @@ void skr_pass_submit(skr_pass_t* pass) {
 			_skr_barrier_batch_t batch;
 			_skr_barrier_batch_init(&batch);
 
-			if (depth && (depth->flags & skr_tex_flags_writeable) && !depth->is_transient_discard) {
-				_skr_barrier_batch_add(&batch, ctx.cmd, depth,
-					_skr_tex_attachment_layout(depth),
+			if (depth && (rp_key.flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load))) {
+				_skr_barrier_batch_add(&batch, ctx.cmd, depth, depth->rest_layout,
 					VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
 					VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
 			}
 			if (color && color != scene_transient && rp_key.color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-				_skr_barrier_batch_add(&batch, ctx.cmd, color,
-					_skr_tex_attachment_layout(color),
+				_skr_barrier_batch_add(&batch, ctx.cmd, color, color->rest_layout,
 					VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 					VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 			}
@@ -1534,15 +1501,10 @@ void skr_pass_submit(skr_pass_t* pass) {
 
 		vkCmdEndRenderPass(ctx.cmd);
 
-		// Render pass finalLayout handles the transition. Just update tracking.
-		_skr_tex_transition_notify_layout(final_output, (final_output->flags & skr_tex_flags_readable)
-			? _skr_tex_sample_layout    (final_output)
-			: _skr_tex_attachment_layout(final_output));
-		// The render pass leaves this in its input-attachment layout, so the
-		// notify at pass begin is stale by now. When it *is* the final output
-		// the notify above already covered it.
-		if (use_msaa && resolve && resolve != final_output)
-			_skr_tex_transition_notify_layout(resolve, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		// Every caller-owned attachment's finalLayout is its rest layout
+		skr_tex_t* attached[4] = { final_output, use_msaa ? resolve : NULL, depth, use_msaa ? NULL : color };
+		for (int32_t i = 0; i < 4; i++)
+			if (attached[i] && !attached[i]->is_transient_discard) _skr_tex_transition_notify_layout(attached[i], attached[i]->rest_layout);
 
 		// Intermediates return to the transient pool for reuse by later passes
 		for (uint32_t i = 0; i < intermediate_count; i++)
