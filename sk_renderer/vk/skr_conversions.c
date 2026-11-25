@@ -212,7 +212,6 @@ uint32_t _skr_index_fmt_to_size(skr_index_fmt_ format) {
 	switch (format) {
 		case skr_index_fmt_u32: return 4;
 		case skr_index_fmt_u16: return 2;
-		case skr_index_fmt_u8:  return 1;
 		default:                return 2;
 	}
 }
@@ -416,7 +415,6 @@ VkIndexType _skr_to_vk_index_fmt(skr_index_fmt_ format) {
 	switch (format) {
 		case skr_index_fmt_u32: return VK_INDEX_TYPE_UINT32;
 		case skr_index_fmt_u16: return VK_INDEX_TYPE_UINT16;
-		case skr_index_fmt_u8:  return VK_INDEX_TYPE_UINT8_EXT;
 		default:                return VK_INDEX_TYPE_UINT16;
 	}
 }

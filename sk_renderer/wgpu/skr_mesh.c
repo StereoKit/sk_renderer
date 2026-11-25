@@ -114,10 +114,6 @@ skr_err_ skr_mesh_create(const skr_vert_type_t* vert_type, skr_index_fmt_ ind_ty
 	// A NULL vert_type is a vertex-pulling mesh: vert_count drives the draw
 	// and all vertex data comes from shader-bound buffers
 	if (vert_type != NULL && !skr_vert_type_is_valid(vert_type)) return skr_err_invalid_parameter;
-	if (ind_type == skr_index_fmt_u8) {
-		skr_log(skr_log_warning, "WebGPU has no 8-bit index format");
-		return skr_err_unsupported;
-	}
 
 	out_mesh->vert_type       = vert_type;
 	out_mesh->ind_format      = ind_type;

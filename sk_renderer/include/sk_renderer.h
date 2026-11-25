@@ -352,7 +352,6 @@ typedef enum skr_cull_ {
 } skr_cull_;
 
 typedef enum skr_index_fmt_ {
-	skr_index_fmt_u8,
 	skr_index_fmt_u16,
 	skr_index_fmt_u32,
 } skr_index_fmt_;
