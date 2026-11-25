@@ -384,12 +384,6 @@ typedef struct {
 	// Deferred compute→graphics barrier (flushed before next render pass)
 	_skr_atomic(uint32_t)    pending_compute_barrier; // set from any recording thread
 
-	// Deferred texture transition tracking (to avoid in-renderpass barriers)
-	skr_tex_t**              pending_transitions;
-	uint8_t*                 pending_transition_types;  // 0=shader_read, 1=storage
-	uint32_t                 pending_transition_count;
-	uint32_t                 pending_transition_capacity;
-
 	// Command system
 	bool                     has_dedicated_transfer;
 	_skr_vk_thread_t         thread_pools[skr_MAX_THREAD_POOLS];
@@ -527,8 +521,6 @@ bool                  _skr_tex_needs_transition             (const skr_tex_t*   
 VkImageLayout         _skr_tex_sample_layout                (const skr_tex_t*     tex); // Canonical layout for sampling a sk_renderer-owned texture (matches descriptor imageLayout)
 const skr_tex_t*      _skr_tex_array_view_src               (const skr_tex_t*     tex);
 VkImageLayout         _skr_tex_attachment_layout            (const skr_tex_t*     tex); // Canonical layout for using a texture as a render-pass attachment (color vs depth, picked from aspect_mask)
-void                  _skr_tex_transition_enqueue           (      skr_tex_t* ref_tex, uint8_t type); // Deferred texture transition queue (to avoid in-renderpass barriers) type: 0=shader_read, 1=storage
-void                  _skr_tex_transition_dequeue           (      skr_tex_t* ref_tex);               // Remove from deferred queue (called on texture destroy)
 
 // vkDeviceWaitIdle with every queue mutex held; the plain call implicitly
 // uses all queues and races worker-thread submits (skr_initialize.c)

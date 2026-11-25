@@ -139,79 +139,33 @@ static VkFramebuffer _skr_get_or_create_framebuffer(VkDevice device, skr_tex_t* 
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Deferred Texture Transition System
+// Global texture transitions
 ///////////////////////////////////////////////////////////////////////////////
 
-// Remove a texture from the deferred transition queue (called on destroy)
-void _skr_tex_transition_dequeue(skr_tex_t* ref_tex) {
-	for (uint32_t i = 0; i < _skr_vk.pending_transition_count; i++) {
-		if (_skr_vk.pending_transitions[i] == ref_tex) {
-			// Swap with last element
-			_skr_vk.pending_transition_count--;
-			_skr_vk.pending_transitions [i] = _skr_vk.pending_transitions [_skr_vk.pending_transition_count];
-			_skr_vk.pending_transition_types[i] = _skr_vk.pending_transition_types[_skr_vk.pending_transition_count];
-			return;
-		}
-	}
+static void _skr_global_tex_transition(_skr_barrier_batch_t* ref_batch, VkCommandBuffer cmd, const skr_tex_t* opt_tex) {
+	if (!opt_tex) return;
+	bool storage = (opt_tex->flags & skr_tex_flags_compute) != 0;
+	if (!_skr_tex_needs_transition(opt_tex, storage ? 1 : 0)) return;
+
+	_skr_barrier_batch_add(ref_batch, cmd, (skr_tex_t*)opt_tex, _skr_tex_sample_layout(opt_tex),
+		storage ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT                    : _SKR_SHADER_STAGES,
+		storage ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT  : VK_ACCESS_SHADER_READ_BIT);
 }
 
-// Queue a texture for transition (will be flushed before next render pass)
-void _skr_tex_transition_enqueue(skr_tex_t* ref_tex, uint8_t type) {
-	if (!ref_tex || !ref_tex->image) return;
-
-	// Check if already queued (avoid duplicates)
-	for (uint32_t i = 0; i < _skr_vk.pending_transition_count; i++) {
-		if (_skr_vk.pending_transitions[i] == ref_tex) {
-			// Update type if needed (storage takes priority over shader_read)
-			if (type > _skr_vk.pending_transition_types[i]) {
-				_skr_vk.pending_transition_types[i] = type;
-			}
-			return;
-		}
-	}
-
-	// Grow array if needed
-	if (_skr_vk.pending_transition_count >= _skr_vk.pending_transition_capacity) {
-		uint32_t new_capacity = _skr_vk.pending_transition_capacity == 0 ? 16 : _skr_vk.pending_transition_capacity * 2;
-		_skr_vk.pending_transitions      = _skr_realloc(_skr_vk.pending_transitions, new_capacity * sizeof(skr_tex_t*));
-		_skr_vk.pending_transition_types = _skr_realloc(_skr_vk.pending_transition_types, new_capacity * sizeof(uint8_t));
-		_skr_vk.pending_transition_capacity = new_capacity;
-	}
-
-	// Add to queue
-	_skr_vk.pending_transitions     [_skr_vk.pending_transition_count] = ref_tex;
-	_skr_vk.pending_transition_types[_skr_vk.pending_transition_count] = type;
-	_skr_vk.pending_transition_count++;
-}
-
-// Flush all pending texture transitions (called before render pass begins)
+// Walks the live globals, so there's no queue for another thread's destroy to race
 static void _skr_flush_texture_transitions(VkCommandBuffer cmd) {
-	if (_skr_vk.pending_transition_count == 0) return;
-
 	_skr_barrier_batch_t batch;
 	_skr_barrier_batch_init(&batch);
 
-	for (uint32_t i = 0; i < _skr_vk.pending_transition_count; i++) {
-		skr_tex_t* tex  = _skr_vk.pending_transitions[i];
-		uint8_t    type = _skr_vk.pending_transition_types[i];
-
-		// Both paths route through _skr_tex_sample_layout (returns GENERAL for
-		// compute-flagged textures, SHADER_READ_ONLY otherwise). The type only
-		// affects stage/access flags.
-		if (type == 1) {  // storage
-			_skr_barrier_batch_add(&batch, cmd, tex, _skr_tex_sample_layout(tex),
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-		} else {  // shader_read
-			// _skr_barrier_batch_add skips if already in target layout
-			_skr_barrier_batch_add(&batch, cmd, tex, _skr_tex_sample_layout(tex),
-				_SKR_SHADER_STAGES,
-				VK_ACCESS_SHADER_READ_BIT);
-		}
+	_skr_globals_snap_t snap = _skr_globals_snap();
+	for (uint32_t i = 0; i < snap.count; i++)
+		_skr_global_tex_transition(&batch, cmd, (const skr_tex_t*)_skr_load_acquire(&_skr_global_tex[i]));
+	if (snap.numeric) {
+		for (uint32_t i = 0; i < _SKR_GLOBAL_NUMERIC_MAX; i++)
+			_skr_global_tex_transition(&batch, cmd, (const skr_tex_t*)_skr_load_acquire(&_skr_global_num_tex[i]));
 	}
 
 	_skr_barrier_batch_flush(&batch, cmd);
-	_skr_vk.pending_transition_count = 0;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -540,18 +494,8 @@ void skr_renderer_end_pass(void) {
 	_skr_pipeline_unlock();
 }
 
-// Runs on every set, changed or not: the texture may have been a render
-// target since. Flushed before the next render pass begins.
-static void _skr_global_tex_transition(const skr_tex_t* opt_tex) {
-	if (!opt_tex) return;
-	uint8_t type = (opt_tex->flags & skr_tex_flags_compute) ? 1 : 0;  // storage : shader_read
-	if (_skr_tex_needs_transition(opt_tex, type))
-		_skr_tex_transition_enqueue((skr_tex_t*)opt_tex, type);
-}
-
 void skr_renderer_set_global_tex(const char* name, const skr_tex_t* opt_tex) {
 	_skr_global_set_tex(name, opt_tex);
-	_skr_global_tex_transition(opt_tex);
 }
 
 void skr_renderer_set_global_buffer(const char* name, const skr_buffer_t* opt_buffer) {
@@ -564,7 +508,6 @@ void skr_renderer_set_global_constants(int32_t bind, const skr_buffer_t* buffer)
 
 void skr_renderer_set_global_texture(int32_t bind, const skr_tex_t* tex) {
 	_skr_global_set_num_tex(bind, tex);
-	_skr_global_tex_transition(tex);
 }
 
 void skr_renderer_set_viewport(skr_rect_t viewport) {

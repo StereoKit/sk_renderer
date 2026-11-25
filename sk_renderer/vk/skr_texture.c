@@ -1207,12 +1207,6 @@ skr_err_ _skr_tex_create_scratch(const skr_tex_t* template_src, skr_tex_t* out_t
 void skr_tex_destroy(skr_tex_t* ref_tex) {
 	if (!ref_tex) return;
 
-	// Remove from deferred transition queue to prevent dangling pointer access.
-	// _skr_tex_transition_for_shader_read enqueues textures for cross-submission
-	// barriers; if the texture is destroyed before the next flush, the pointer
-	// would be dangling.
-	_skr_tex_transition_dequeue(ref_tex);
-
 	_skr_destroy_batch_begin();
 	_skr_destroy_shared_framebuffer(ref_tex->framebuffer);
 	_skr_destroy_shared_framebuffer(ref_tex->framebuffer_depth);

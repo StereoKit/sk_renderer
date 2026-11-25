@@ -1840,8 +1840,6 @@ void skr_shutdown(void) {
 	if (_skr_vk.sampler_image_proc != VK_NULL_HANDLE) vkDestroySampler(_skr_vk.device, _skr_vk.sampler_image_proc, NULL);
 
 	// Free dynamic arrays
-	if (_skr_vk.pending_transitions)      _skr_free(_skr_vk.pending_transitions);
-	if (_skr_vk.pending_transition_types) _skr_free(_skr_vk.pending_transition_types);
 	for (uint32_t i = 0; i < _skr_vk.enabled_instance_ext_count; i++) _skr_free(_skr_vk.enabled_instance_exts[i]);
 	for (uint32_t i = 0; i < _skr_vk.enabled_device_ext_count;   i++) _skr_free(_skr_vk.enabled_device_exts  [i]);
 	if (_skr_vk.enabled_instance_exts) _skr_free(_skr_vk.enabled_instance_exts);
