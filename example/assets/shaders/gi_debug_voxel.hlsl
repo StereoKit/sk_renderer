@@ -15,7 +15,7 @@ struct Inst {
 	float3 pos;   // xyz=voxel center position
 	float  _pad;
 };
-StructuredBuffer<Inst> inst : register(t2, space0);
+StructuredBuffer<Inst> inst : register(t12, space0);
 
 ///////////////////////////////////////////
 // GI Probe Buffer (b12)

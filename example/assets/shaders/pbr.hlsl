@@ -28,7 +28,7 @@ float2 _mat_pad;
 struct Inst {
 	float4x4 world;
 };
-StructuredBuffer<Inst> inst : register(t2);
+StructuredBuffer<Inst> inst : register(t12);
 
 ///////////////////////////////////////////
 // Textures - Using slots 3,4,5,6 to avoid conflicts with t2 (instance buffer)

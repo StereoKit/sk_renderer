@@ -226,7 +226,7 @@ skr_err_ skr_material_create(skr_material_info_t info, skr_material_t* out_mater
 	// Check if we have a buffer bound to the system buffer slot
 	out_material->has_system_buffer = false;
 	for (uint32_t i = 0; i < meta->buffer_count; i++) {
-		if (meta->buffers[i].bind.slot == SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot && meta->buffers[i].bind.stage_bits != 0) {
+		if (meta->buffers[i].bind.slot == SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM && meta->buffers[i].bind.stage_bits != 0) {
 			out_material->has_system_buffer = true;
 			break;
 		}
@@ -235,7 +235,7 @@ skr_err_ skr_material_create(skr_material_info_t info, skr_material_t* out_mater
 	// Check if we have a StructuredBuffer bound to the instance buffer slot
 	out_material->instance_buffer_stride = 0;
 	for (uint32_t i = 0; i < meta->resource_count; i++) {
-		if (meta->resources[i].bind.slot == SKSC_SLOT_TEXTURE + _skr_vk.bind_settings.instance_slot && meta->resources[i].bind.register_type == skr_register_read_buffer && meta->resources[i].bind.stage_bits != 0) {
+		if (meta->resources[i].bind.slot == SKSC_SLOT_TEXTURE + SKR_BIND_INSTANCE && meta->resources[i].bind.register_type == skr_register_read_buffer && meta->resources[i].bind.stage_bits != 0) {
 			out_material->instance_buffer_stride = meta->resources[i].element_size;
 			break;
 		}

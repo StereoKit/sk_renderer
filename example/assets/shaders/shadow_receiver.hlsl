@@ -8,7 +8,7 @@
 struct Inst {
 	float4x4 world;
 };
-StructuredBuffer<Inst> inst : register(t2, space0);
+StructuredBuffer<Inst> inst : register(t12, space0);
 
 // Shadow buffer - contains shadow mapping parameters
 cbuffer ShadowBuffer : register(b13, space0) {

@@ -52,7 +52,7 @@ struct Instance {
 // Buffers
 ///////////////////////////////////////////////////////////////////////////////
 
-StructuredBuffer<Instance> inst   : register(t2, space0);
+StructuredBuffer<Instance> inst   : register(t12, space0);
 StructuredBuffer<Curve>    curves : register(t3);
 StructuredBuffer<Glyph>    glyphs : register(t4);
 

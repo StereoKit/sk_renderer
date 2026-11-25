@@ -356,8 +356,6 @@ typedef struct {
 	void*                  (*realloc_func)(void* ptr, size_t size);
 	void                   (*free_func)   (void* ptr);
 
-	// Bind slot configuration
-	skr_bind_settings_t      bind_settings;
 	skr_buffering_           buffering;
 	bool                     in_frame;  // True when between frame_begin and frame_end
 	uint32_t                 frame;

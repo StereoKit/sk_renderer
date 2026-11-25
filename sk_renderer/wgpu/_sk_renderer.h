@@ -109,7 +109,6 @@ typedef struct _skr_wgpu_state_t {
 
 	_skr_atomic(uint64_t) next_uid; // see _skr_uid_new
 
-	skr_bind_settings_t binds;    // resolved bind slots (material/system/instance)
 	bool                initialized;
 } _skr_wgpu_state_t;
 

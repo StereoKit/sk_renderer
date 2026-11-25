@@ -510,9 +510,9 @@ _skr_bump_slots_t _skr_bump_slots(const sksc_shader_meta_t* meta, uint8_t stage_
 		};
 	}
 	return (_skr_bump_slots_t){
-		.params   = SKSC_SLOT_CONSTANT + (uint32_t)_skr_wgpu.binds.material_slot,
-		.system   = SKSC_SLOT_CONSTANT + (uint32_t)_skr_wgpu.binds.system_slot,
-		.instance = SKSC_SLOT_TEXTURE  + (uint32_t)_skr_wgpu.binds.instance_slot,
+		.params   = SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,
+		.system   = SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,
+		.instance = SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE,
 	};
 }
 

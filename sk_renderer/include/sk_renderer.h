@@ -544,14 +544,10 @@ typedef struct skr_device_create_info_t {
 typedef void* (*skr_device_create_callback_t)(skr_device_create_info_t* create_info, void* user_data);
 #endif // SKR_VK
 
-// Bind slot configuration for shader/renderer coordination.
-// These values must match between skshaderc and sk_renderer.
-// Default values (if all zeros): material=0, system=1, instance=2
-typedef struct skr_bind_settings_t {
-	int32_t material_slot; // Slot for material cbuffer (default: 0)
-	int32_t system_slot;   // Slot for system buffer (default: 1)
-	int32_t instance_slot; // Slot for instance buffer (default: 2)
-} skr_bind_settings_t;
+// Shader registers sk_renderer fills itself on every draw
+#define SKR_BIND_MATERIAL  0 // b0: the material's parameters ($Globals)
+#define SKR_BIND_SYSTEM    1 // b1: a pass's system data, see skr_pass_draw_t
+#define SKR_BIND_INSTANCE 12 // t12: a StructuredBuffer of per-instance data
 
 typedef struct skr_settings_t {
 	const char*  app_name;
@@ -601,8 +597,6 @@ typedef struct skr_settings_t {
 	void       (*free_func)   (void* ptr);
 
 	
-	const skr_bind_settings_t* bind_settings; // Bind slot configuration (NULL = use defaults: material=0, system=1, instance=2)
-
 	skr_buffering_ buffering; // Swapchain image count (default = triple)
 } skr_settings_t;
 

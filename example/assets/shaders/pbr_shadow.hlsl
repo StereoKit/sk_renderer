@@ -27,7 +27,7 @@ float2 _mat_pad;
 struct Inst {
 	float4x4 world;
 };
- StructuredBuffer<Inst> inst : register(t2);
+ StructuredBuffer<Inst> inst : register(t12);
 
 ///////////////////////////////////////////
 // Shadow Buffer (b13, matches shadow_receiver.hlsl)

@@ -8,7 +8,7 @@ float4 emissive;
 struct Inst {
 	float4x4 world;
 };
-StructuredBuffer<Inst> inst : register(t2, space0);
+StructuredBuffer<Inst> inst : register(t12, space0);
 
 struct vsIn {
 	float3 pos  : SV_POSITION;

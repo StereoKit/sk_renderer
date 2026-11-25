@@ -10,7 +10,7 @@ struct Inst {
 	// on WebGPU. Scalars land at 68/72/76 under both rule sets — stride 80.
 	float    _pad0, _pad1, _pad2;
 };
-StructuredBuffer<Inst> inst : register(t2, space0);
+StructuredBuffer<Inst> inst : register(t12, space0);
 
 struct vsIn {
 	float3 pos  : SV_POSITION;

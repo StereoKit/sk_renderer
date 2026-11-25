@@ -840,17 +840,6 @@ bool skr_init(skr_settings_t settings) {
 	_skr_scratch_pool_init();
 	_skr_transient_pool_init();
 
-	// Set up bind slot configuration (use defaults if not provided)
-	if (settings.bind_settings) {
-		_skr_vk.bind_settings = *settings.bind_settings;
-	} else {
-		_skr_vk.bind_settings = (skr_bind_settings_t){
-			.material_slot = 0,
-			.system_slot   = 1,
-			.instance_slot = 2,
-		};
-	}
-
 	_skr_vk.buffering = settings.buffering == skr_buffering_default
 		? skr_buffering_triple
 		: settings.buffering;

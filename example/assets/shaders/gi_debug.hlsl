@@ -17,7 +17,7 @@ uint debug_mode;
 struct Inst {
 	float4 pos_scale; // xyz=position, w=uniform scale
 };
-StructuredBuffer<Inst> inst : register(t2, space0);
+StructuredBuffer<Inst> inst : register(t12, space0);
 
 ///////////////////////////////////////////
 // GI Probe Buffer (b12)

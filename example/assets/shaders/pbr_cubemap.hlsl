@@ -21,7 +21,7 @@ float4 tex_trans;
 struct Inst {
 	float4x4 world;
 };
- StructuredBuffer<Inst> inst : register(t2);
+ StructuredBuffer<Inst> inst : register(t12);
 
 ///////////////////////////////////////////
 // Shadow Buffer (b13)

@@ -84,10 +84,6 @@ bool skr_init(skr_settings_t settings) {
 	_skr_realloc_fn = settings.realloc_func;
 	_skr_free_fn    = settings.free_func;
 
-	_skr_wgpu.binds = settings.bind_settings
-		? *settings.bind_settings
-		: (skr_bind_settings_t){ .material_slot = 0, .system_slot = 1, .instance_slot = 2 };
-
 	if (settings.wgpu_device != NULL) {
 		// Pre-initialized path: JS (web) or the host app supplies the device.
 		// Mandatory on web, where main() can never block to request one.

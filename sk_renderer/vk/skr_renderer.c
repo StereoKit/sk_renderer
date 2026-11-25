@@ -467,12 +467,12 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 	if (material->param_buffer_size > 0) {
 		skr_bump_result_t param_bump = _skr_bump_ring_write(ctx.const_ring, material->param_buffer, material->param_buffer_size);
 		if (param_bump.buffer)
-			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot, false, param_bump.buffer, param_bump.uid, param_bump.offset, material->param_buffer_size);
+			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, param_bump.buffer, param_bump.uid, param_bump.offset, material->param_buffer_size);
 	}
 
 	// Material texture and buffer binds
 	const sksc_shader_meta_t* meta = &material->key.shader->meta;
-	const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot };
+	const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
 
 	skr_material_bind_t* mat_binds = _skr_bind_pool_get(material->bind_start);
 
@@ -612,17 +612,17 @@ static bool _skr_list_bind_descriptors(const _skr_cmd_ctx_t* ctx, const skr_rend
 	_skr_desc_writes_begin(&desc, item->pipeline_material_idx);
 
 	if (item->param_buffer_size > 0 && material_bump.buffer)
-		_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot, false, material_bump.buffer, material_bump.uid, material_bump.offset + item->param_data_offset, item->param_buffer_size);
+		_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, material_bump.buffer, material_bump.uid, material_bump.offset + item->param_data_offset, item->param_buffer_size);
 	if ((item->flags & skr_item_flag_system_buffer) && system_bump.buffer)
-		_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot,   false, system_bump.buffer,   system_bump.uid, system_bump.offset,   system_data_size);
+		_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,   false, system_bump.buffer,   system_bump.uid, system_bump.offset,   system_data_size);
 	if ((item->flags & skr_item_flag_instance_buffer) && instance_bump.buffer)
-		_skr_write_buffer(&desc, SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot, true,  instance_bump.buffer, instance_bump.uid, instance_bump.offset, instance_range);
+		_skr_write_buffer(&desc, SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE, true,  instance_bump.buffer, instance_bump.uid, instance_bump.offset, instance_range);
 
 	// Anything else at the instance register, like a Texture2D, binds normally
 	const int32_t ignore_slots[] = {
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot,
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot,
-		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot };
+		SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,
+		SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,
+		SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE };
 	int32_t ignore_ct = (item->flags & skr_item_flag_instance_buffer) ? 3 : 2;
 
 	const skr_material_bind_t* binds = _skr_bind_pool_get(item->bind_start);
@@ -806,14 +806,14 @@ void skr_renderer_draw_mesh_immediate(skr_mesh_t* mesh, skr_material_t* material
 	if (material->param_buffer_size > 0) {
 		skr_bump_result_t material_bump = _skr_bump_ring_write(ctx.const_ring, material->param_buffer, material->param_buffer_size);
 		if (material_bump.buffer)
-			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot, false, material_bump.buffer, material_bump.uid, material_bump.offset, material->param_buffer_size);
+			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, material_bump.buffer, material_bump.uid, material_bump.offset, material->param_buffer_size);
 	}
 
 	// No system buffer or instance buffer for immediate draws
 	const int32_t ignore_slots[] = {
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot,
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot,
-		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot };
+		SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,
+		SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,
+		SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE };
 	int32_t ignore_ct = material->instance_buffer_stride > 0 ? 3 : 2;
 
 	// Add material texture and buffer bindings
@@ -923,7 +923,7 @@ static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material
 	if (mat->param_buffer_size > 0) {
 		skr_bump_result_t param_bump = _skr_bump_ring_write(ctx->const_ring, mat->param_buffer, mat->param_buffer_size);
 		if (param_bump.buffer)
-			_skr_write_buffer(out_writes, SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot, false, param_bump.buffer, param_bump.uid, param_bump.offset, mat->param_buffer_size);
+			_skr_write_buffer(out_writes, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, param_bump.buffer, param_bump.uid, param_bump.offset, mat->param_buffer_size);
 	}
 
 	// System data buffer, the same per-pass data the geometry draws get, so
@@ -931,16 +931,16 @@ static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material
 	if (mat->has_system_buffer && system_data && system_data_size > 0) {
 		skr_bump_result_t system_bump = _skr_bump_ring_write(ctx->const_ring, system_data, system_data_size);
 		if (system_bump.buffer)
-			_skr_write_buffer(out_writes, SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot, false, system_bump.buffer, system_bump.uid, system_bump.offset, system_data_size);
+			_skr_write_buffer(out_writes, SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM, false, system_bump.buffer, system_bump.uid, system_bump.offset, system_data_size);
 	}
 
 	// Material texture/buffer/input attachment binds. The instance buffer is
 	// ignored like the draw path does — shader includes may declare it even
 	// though a fullscreen subpass never reads instances.
 	const int32_t ignore_slots[] = {
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot,
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot,
-		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot };
+		SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,
+		SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,
+		SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE };
 
 	return _skr_material_add_writes(binds, mat->bind_count,
 		(skr_stage_)(skr_stage_vertex | skr_stage_pixel),
