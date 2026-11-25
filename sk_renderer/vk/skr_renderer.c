@@ -111,20 +111,6 @@ static VkFramebuffer _skr_pass_framebuffer(VkRenderPass render_pass, skr_tex_t* 
 // Rendering
 ///////////////////////////////////////////////////////////////////////////////
 
-// Flush deferred compute→graphics barrier. Called before render passes and blits
-// to ensure compute writes are visible to vertex/fragment stages.
-static void _skr_flush_pending_compute_barrier(VkCommandBuffer cmd) {
-	if (!_skr_exchange_u32(&_skr_vk.pending_compute_barrier, 0)) return;
-	vkCmdPipelineBarrier(cmd,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-		0, 1, &(VkMemoryBarrier){
-			.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-			.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-		}, 0, NULL, 0, NULL);
-}
-
 void skr_renderer_frame_begin(void) {
 	_skr_vk.in_frame = true;
 	// The frame thread holds the long-lived open buffer, so it retires shared destroys
@@ -152,9 +138,7 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 
 	assert(count <= SKR_MAX_SURFACES && "Maximum surfaces supported for VR stereo");
 
-	// Flush any pending compute→graphics barrier before present
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
-	_skr_flush_pending_compute_barrier(cmd);
 
 	// Write end timestamp
 	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _skr_vk.timestamp_pool, _skr_vk.flight_idx * 2 + 1);
@@ -290,7 +274,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 
 	// Flush pending transitions and compute→graphics barrier BEFORE render pass
-	_skr_flush_pending_compute_barrier(cmd);
+	_skr_cmd_flush_writes(cmd, _SKR_FLUSH_FOR_DRAW_STAGES, _SKR_FLUSH_FOR_DRAW_ACCESS);
 
 	// Register render pass format with pipeline system
 	skr_pipeline_renderpass_key_t rp_key = {
@@ -476,7 +460,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 	}
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_flush_pending_compute_barrier(ctx.cmd);
+	_skr_cmd_flush_writes(ctx.cmd, _SKR_FLUSH_FOR_DRAW_STAGES, _SKR_FLUSH_FOR_DRAW_ACCESS);
 
 	_skr_desc_writes_t desc;
 	_skr_desc_writes_begin(&desc, material->pipeline_material_idx);
@@ -1006,7 +990,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 
 	_skr_pipeline_lock();
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_flush_pending_compute_barrier(ctx.cmd);
+	_skr_cmd_flush_writes(ctx.cmd, _SKR_FLUSH_FOR_DRAW_STAGES, _SKR_FLUSH_FOR_DRAW_ACCESS);
 
 	// Depth becomes a postfx input attachment when any postfx shader declares
 	// an input attachment named "depth". Under MSAA the geometry subpass also

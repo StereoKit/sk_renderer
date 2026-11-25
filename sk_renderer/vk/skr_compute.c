@@ -436,16 +436,6 @@ static bool _skr_compute_record(const skr_compute_t* compute, const skr_material
 
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute->pipeline);
 
-	if (opt_indirect) {
-		vkCmdPipelineBarrier(cmd,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-			0, 1, &(VkMemoryBarrier){
-				.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-				.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-				.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-			}, 0, NULL, 0, NULL);
-	}
-
 	int32_t fail_idx = _skr_material_add_writes(binds, bind_count, skr_stage_compute, &global_slot, global_slot >= 0 ? 1 : 0, &desc);
 	if (fail_idx >= 0) {
 		skr_log(skr_log_critical, "Compute dispatch missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
@@ -454,21 +444,11 @@ static bool _skr_compute_record(const skr_compute_t* compute, const skr_material
 	}
 
 	if (_skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute->bind_start, compute->layout, compute->descriptor_layout, &desc)) {
+		_skr_cmd_flush_writes(cmd, _SKR_FLUSH_FOR_COMPUTE_STAGES, _SKR_FLUSH_FOR_COMPUTE_ACCESS);
 		if (opt_indirect) vkCmdDispatchIndirect(cmd, opt_indirect->buffer, 0);
 		else              vkCmdDispatch        (cmd, x, y, z);
+		_skr_cmd_note_writes(_skr_write_compute);
 	}
-
-	// Compute→compute memory barrier (immediate). Compute→graphics barrier is
-	// deferred via pending_compute_barrier and flushed before the next render pass.
-	vkCmdPipelineBarrier(cmd,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		0, 1, &(VkMemoryBarrier){
-			.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-			.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-		}, 0, NULL, 0, NULL);
-	_skr_store_u32(&_skr_vk.pending_compute_barrier, 1);
 
 	_skr_cmd_release(cmd);
 	return true;

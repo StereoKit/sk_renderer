@@ -264,6 +264,7 @@ typedef struct {
 	uint32_t               cur;             // Slot recording now (ref_count > 0) or last submitted
 	uint32_t               thread_idx;
 	_skr_atomic(int32_t)   ref_count;       // Open-buffer depth; other threads read it at submit
+	uint32_t               pending_writes;  // _skr_write_ bits recorded here but not yet made visible
 	bool                   alive;
 } _skr_vk_thread_t;
 
@@ -383,9 +384,6 @@ typedef struct {
 	skr_tex_t*               current_color_texture;    // Track color texture for layout transitions
 	skr_tex_t*               current_depth_texture;    // Track depth texture for layout transitions
 	skr_tex_t*               current_resolve_texture;  // Track resolve target for layout transitions
-
-	// Deferred compute→graphics barrier (flushed before next render pass)
-	_skr_atomic(uint32_t)    pending_compute_barrier; // set from any recording thread
 
 	// Command system
 	bool                     has_dedicated_transfer;
@@ -517,6 +515,18 @@ void                  _skr_cmd_shutdown                     (void);
 _skr_vk_thread_t*     _skr_cmd_get_thread                   (void);
 _skr_cmd_ctx_t        _skr_cmd_begin                        (void);
 skr_future_t          _skr_cmd_end_submit                   (const VkSemaphore* opt_waits, uint32_t wait_count, const VkSemaphore* opt_signals, uint32_t signal_count);
+// Shader writes a later command in the same command buffer may read. Producers
+// note them, consumers flush them, and every command buffer ends flushed.
+typedef enum {
+	_skr_write_compute  = 1 << 0,
+	_skr_write_graphics = 1 << 1, // vertex/fragment storage writes
+} _skr_write_;
+void                  _skr_cmd_note_writes                  (uint32_t writes);
+void                  _skr_cmd_flush_writes                 (VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
+#define _SKR_FLUSH_FOR_DRAW_STAGES   (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+#define _SKR_FLUSH_FOR_DRAW_ACCESS   (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+#define _SKR_FLUSH_FOR_COMPUTE_STAGES (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+#define _SKR_FLUSH_FOR_COMPUTE_ACCESS (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
 _skr_cmd_ctx_t        _skr_cmd_acquire                      (void);
 void                  _skr_cmd_release                      (VkCommandBuffer buffer);
 

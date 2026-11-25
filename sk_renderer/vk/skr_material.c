@@ -602,6 +602,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			uint32_t range  = own ? binds[i].buffer_range  : 0;
 
 			_skr_write_buffer(ref_writes, (uint32_t)slot, true, buffer->buffer, buffer->uid, offset, range > 0 ? range : buffer->size);
+			if (stage_mask & (skr_stage_vertex | skr_stage_pixel)) _skr_cmd_note_writes(_skr_write_graphics);
 		} break;
 		case skr_register_readwrite_tex: { // Storage images (RWTexture2D, etc.)
 			const skr_tex_t* tex = _skr_bind_tex(globals, &binds[i]);
@@ -611,6 +612,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			// same value the spec mandates for STORAGE_IMAGE, but routes through the
 			// single canonical-layout helper for consistency with the sampled path.
 			_skr_write_image(ref_writes, (uint32_t)slot, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, tex->sampler, tex->view, tex->bind_uid, _skr_tex_sample_layout(tex));
+			if (stage_mask & (skr_stage_vertex | skr_stage_pixel)) _skr_cmd_note_writes(_skr_write_graphics);
 		} break;
 		case skr_register_input_attachment: { // Input attachments (SubpassInput)
 			skr_tex_t* tex = binds[i].texture;

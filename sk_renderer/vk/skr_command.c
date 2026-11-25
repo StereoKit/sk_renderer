@@ -545,10 +545,37 @@ _skr_cmd_ctx_t _skr_cmd_acquire(void) {
 
 ///////////////////////////////////////////////////////////////////////////////
 
+void _skr_cmd_note_writes(uint32_t writes) {
+	_skr_cmd_get_thread()->pending_writes |= writes;
+}
+
+// One memory barrier from every pending writer stage to the consumer about to run
+static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+	if (thread->pending_writes == 0) return;
+
+	VkPipelineStageFlags src_stage = 0;
+	if (thread->pending_writes & _skr_write_compute)  src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (thread->pending_writes & _skr_write_graphics) src_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	thread->pending_writes = 0;
+
+	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &(VkMemoryBarrier){
+		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+		.dstAccessMask = dst_access,
+	}, 0, NULL, 0, NULL);
+}
+
+void _skr_cmd_flush_writes(VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+	_skr_flush_pending_writes(_skr_cmd_get_thread(), cmd, dst_stage, dst_access);
+}
+
 // Ends and submits the recording slot. Callers own ref_count and keep it
 // above zero until this returns, see _skr_cmd_release.
 static skr_future_t _skr_cmd_submit(_skr_vk_thread_t* ref_pool, const VkSemaphore* opt_waits, uint32_t wait_count, const VkSemaphore* opt_signals, uint32_t signal_count) {
 	_skr_cmd_ring_slot_t* slot = &ref_pool->cmd_ring[ref_pool->cur];
+	// The next submission, or a host read after the fence, sees every write recorded here
+	_skr_flush_pending_writes(ref_pool, slot->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
 	vkEndCommandBuffer(slot->cmd);
 
 	assert(wait_count   <= SKR_MAX_SURFACES && "Wait count exceeds maximum surfaces");
