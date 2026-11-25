@@ -721,6 +721,11 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 		skr_log(skr_log_warning, "Texture format doesn't support render-based mipgen (block-compressed); upload pre-compressed mips via skr_tex_set_data instead");
 		return;
 	}
+	// WebGPU has no blit, and the render path draws 2D slices
+	if (ref_tex->flags & skr_tex_flags_3d) {
+		skr_log(skr_log_warning, "3D textures can't generate mips on WebGPU; upload them via skr_tex_set_data instead");
+		return;
+	}
 
 	// A caller-supplied filter shader replaces the builtin material — it's a
 	// render (fullscreen) shader following the same convention (src_size/

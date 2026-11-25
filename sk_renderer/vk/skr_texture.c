@@ -1427,7 +1427,8 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 		    _skr_tex_generate_mips_compute(_skr_vk.device, ref_tex, mip_levels, opt_filter_shader)) {
 			return;
 		}
-		if (opt_filter_shader->pixel_stage.shader != VK_NULL_HANDLE) {
+		// The render path draws 2D slices, so it can't filter across depth
+		if (opt_filter_shader->pixel_stage.shader != VK_NULL_HANDLE && !(ref_tex->flags & skr_tex_flags_3d)) {
 			_skr_tex_generate_mips_render(_skr_vk.device, ref_tex, mip_levels, opt_filter_shader);
 			return;
 		}
@@ -1462,9 +1463,9 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 	// at init time.
 	if (has_color) {
 		const skr_shader_t* builtin =
-			(ref_tex->flags & skr_tex_flags_cubemap) ? &_skr_vk.builtin_mipgen_cube :
-			(ref_tex->layer_count > 1)               ? NULL                         :
-			                                           &_skr_vk.builtin_mipgen_2d;
+			(ref_tex->flags & skr_tex_flags_cubemap)                              ? &_skr_vk.builtin_mipgen_cube :
+			(ref_tex->layer_count > 1 || (ref_tex->flags & skr_tex_flags_3d))    ? NULL                         :
+			                                                                        &_skr_vk.builtin_mipgen_2d;
 		if (builtin && skr_shader_is_valid(builtin)) {
 			_skr_tex_generate_mips_render(_skr_vk.device, ref_tex, mip_levels, builtin);
 			return;
@@ -1500,10 +1501,12 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 	// Generate each mip level by blitting from the previous level
 	int32_t mip_width  = ref_tex->size.x;
 	int32_t mip_height = ref_tex->size.y;
+	int32_t mip_depth  = ref_tex->size.z;
 
 	for (int32_t i = 1; i < mip_levels; i++) {
 		int32_t next_mip_width  = mip_width  > 1 ? mip_width  / 2 : 1;
 		int32_t next_mip_height = mip_height > 1 ? mip_height / 2 : 1;
+		int32_t next_mip_depth  = mip_depth  > 1 ? mip_depth  / 2 : 1;
 
 		// Transition mip i from UNDEFINED to TRANSFER_DST_OPTIMAL
 		_skr_transition_image_layout(ctx.cmd, ref_tex->image, ref_tex->aspect_mask, i, 1, ref_tex->layer_count,
@@ -1520,7 +1523,7 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 				.layerCount     = ref_tex->layer_count,
 			},
 			.srcOffsets[0] = {0, 0, 0},
-			.srcOffsets[1] = {mip_width, mip_height, 1},
+			.srcOffsets[1] = {mip_width, mip_height, mip_depth},
 			.dstSubresource = {
 				.aspectMask     = ref_tex->aspect_mask,
 				.mipLevel       = i,
@@ -1528,7 +1531,7 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 				.layerCount     = ref_tex->layer_count,
 			},
 			.dstOffsets[0] = {0, 0, 0},
-			.dstOffsets[1] = {next_mip_width, next_mip_height, 1},
+			.dstOffsets[1] = {next_mip_width, next_mip_height, next_mip_depth},
 		};
 
 		vkCmdBlitImage(ctx.cmd,
@@ -1544,6 +1547,7 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 
 		mip_width  = next_mip_width;
 		mip_height = next_mip_height;
+		mip_depth  = next_mip_depth;
 	}
 
 	// Transition back to shader read layout (automatic system handles this)
