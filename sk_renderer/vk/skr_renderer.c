@@ -1032,10 +1032,24 @@ void skr_pass_add_resolve(skr_pass_t* pass, skr_material_t* resolve_material) {
 	pass->resolve_material = resolve_material;
 }
 
+static void _skr_bind_pass_input(const sksc_shader_meta_t* meta, skr_material_bind_t* ref_binds, const char* name, skr_tex_t* opt_tex) {
+	uint64_t hash = skr_hash(name);
+	for (uint32_t i = 0; i < meta->resource_count; i++) {
+		if (meta->resources[i].name_hash == hash) { ref_binds[meta->buffer_count + i].texture = opt_tex; return; }
+	}
+}
+
 // Build descriptor writes for a material's parameter buffer, system buffer,
 // and resource bindings. Used by resolve and postfx subpasses. Returns -1 on
-// success, or the failing bind index.
-static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material_t* mat, const void* system_data, uint32_t system_data_size, _skr_desc_writes_t* out_writes) {
+// success, or the failing bind index. Inputs go into a copy of the binds, so
+// the caller's material never keeps a pooled transient.
+static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material_t* mat, const void* system_data, uint32_t system_data_size, bool bind_color, skr_tex_t* opt_color, bool bind_depth, skr_tex_t* opt_depth, _skr_desc_writes_t* out_writes) {
+	skr_material_bind_t binds[_SKR_DESC_WRITES_MAX];
+	memcpy(binds, _skr_bind_pool_get(mat->bind_start), mat->bind_count * sizeof(skr_material_bind_t));
+	const sksc_shader_meta_t* meta = &mat->key.shader->meta;
+	if (bind_color) _skr_bind_pass_input(meta, binds, "color", opt_color);
+	if (bind_depth) _skr_bind_pass_input(meta, binds, "depth", opt_depth);
+
 	_skr_desc_writes_begin(out_writes, mat->pipeline_material_idx);
 
 	if (mat->param_buffer_size > 0) {
@@ -1060,7 +1074,7 @@ static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material
 		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot,
 		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot };
 
-	return _skr_material_add_writes(_skr_bind_pool_get(mat->bind_start), mat->bind_count,
+	return _skr_material_add_writes(binds, mat->bind_count,
 		(skr_stage_)(skr_stage_vertex | skr_stage_pixel),
 		ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), out_writes);
 }
@@ -1433,23 +1447,16 @@ void skr_pass_submit(skr_pass_t* pass) {
 			// or the MSAA depth for SubpassInputMS).
 			const sksc_pass_inputs_t* res_in = &resolve_mat->key.shader->pass_inputs;
 			bool resolve_skip = false;
-			if (res_in->input_color && color)
-				skr_material_set_tex(resolve_mat, "color", color);
-			if (res_in->input_depth) {
-				if (resolve_reads_depth) {
-					skr_material_set_tex(resolve_mat, "depth", depth_resolve_tex ? depth_resolve_tex : depth);
-				} else {
-					// Clear any stale bind (e.g. last frame's pooled transient)
-					// so the missing input stays detectable, not dangling
-					skr_material_set_tex(resolve_mat, "depth", NULL);
-					skr_log(skr_log_warning, "Resolve material reads depth, which this pass can't provide. Skipping the resolve, its output is undefined");
-					resolve_skip = true;
-				}
+			if (res_in->input_depth && !resolve_reads_depth) {
+				skr_log(skr_log_warning, "Resolve material reads depth, which this pass can't provide. Skipping the resolve, its output is undefined");
+				resolve_skip = true;
 			}
 
 			_skr_desc_writes_t desc = {0};
 			if (!resolve_skip) {
-				int32_t fail_idx = _skr_build_material_descriptors(&ctx, resolve_mat, pass->draws[0].system_data, pass->draws[0].system_data_size, &desc);
+				int32_t fail_idx = _skr_build_material_descriptors(&ctx, resolve_mat, pass->draws[0].system_data, pass->draws[0].system_data_size,
+					res_in->input_color && color, color,
+					res_in->input_depth,          depth_resolve_tex ? depth_resolve_tex : depth, &desc);
 				if (fail_idx >= 0) {
 					skr_log(skr_log_critical, "Resolve subpass missing binding '%s'. Skipping the resolve, its output is undefined", _skr_material_bind_name(&resolve_mat->key.shader->meta, fail_idx));
 					resolve_skip = true;
@@ -1489,22 +1496,17 @@ void skr_pass_submit(skr_pass_t* pass) {
 			// A tile attachment named "color" also binds the previous scene
 			// target. It reads on-tile via VK_QCOM_tile_shading rather than as
 			// an input attachment, so neighborhood reads within the apron work.
-			if (fx_in->tile_color && prev_color) {
-				if (!(prev_color->flags & skr_tex_flags_readable))
-					skr_log(skr_log_critical, "PostFX %u reads the scene as a tile attachment, which needs the scene target created with skr_tex_flags_readable", p);
-				skr_material_set_tex(postfx_mat, "color", prev_color);
-			}
-			if (fx_in->input_color && prev_color)
-				skr_material_set_tex(postfx_mat, "color", prev_color);
+			if (fx_in->tile_color && prev_color && !(prev_color->flags & skr_tex_flags_readable))
+				skr_log(skr_log_critical, "PostFX %u reads the scene as a tile attachment, which needs the scene target created with skr_tex_flags_readable", p);
 			if (fx_in->input_depth && !postfx_reads_depth) {
 				skr_log(skr_log_warning, "PostFX %u reads depth, which this pass can't provide. Skipping it", p);
 				continue;
 			}
-			if (fx_in->input_depth)
-				skr_material_set_tex(postfx_mat, "depth", depth_resolve_tex ? depth_resolve_tex : depth);
 
 			_skr_desc_writes_t desc;
-			int32_t fail_idx = _skr_build_material_descriptors(&ctx, postfx_mat, pass->draws[0].system_data, pass->draws[0].system_data_size, &desc);
+			int32_t fail_idx = _skr_build_material_descriptors(&ctx, postfx_mat, pass->draws[0].system_data, pass->draws[0].system_data_size,
+				(fx_in->tile_color || fx_in->input_color) && prev_color, prev_color,
+				fx_in->input_depth,                                      depth_resolve_tex ? depth_resolve_tex : depth, &desc);
 			if (fail_idx >= 0) {
 				skr_log(skr_log_critical, "PostFX %u missing binding '%s'", p, _skr_material_bind_name(&postfx_mat->key.shader->meta, fail_idx));
 				continue;
