@@ -411,12 +411,14 @@ void skr_renderer_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_
 		};
 		bool has_stencil = _pass.base_key.depth_format == WGPUTextureFormat_Depth24PlusStencil8 ||
 		                   _pass.base_key.depth_format == WGPUTextureFormat_Depth32FloatStencil8;
+		// Matches Vulkan, where only readable depth is stored and so can be loaded
+		bool can_load    = depth && (depth->flags & skr_tex_flags_readable);
 		WGPURenderPassDepthStencilAttachment depth_attach = {
 			.view              = depth ? _skr_tex_layer_view(depth, bit) : NULL,
-			.depthLoadOp       = (clear & skr_clear_depth) ? WGPULoadOp_Clear : WGPULoadOp_Load,
+			.depthLoadOp       = can_load && !(clear & skr_clear_depth) ? WGPULoadOp_Load : WGPULoadOp_Clear,
 			.depthStoreOp      = WGPUStoreOp_Store,
 			.depthClearValue   = clear_depth,
-			.stencilLoadOp     = !has_stencil ? WGPULoadOp_Undefined : (clear & skr_clear_stencil) ? WGPULoadOp_Clear : WGPULoadOp_Load,
+			.stencilLoadOp     = !has_stencil ? WGPULoadOp_Undefined : can_load && !(clear & skr_clear_stencil) ? WGPULoadOp_Load : WGPULoadOp_Clear,
 			.stencilStoreOp    = !has_stencil ? WGPUStoreOp_Undefined : WGPUStoreOp_Store,
 			.stencilClearValue = clear_stencil,
 		};

@@ -304,6 +304,14 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 
 // Clear wins over discard, a missing bit still means LOAD. Anything but LOAD
 // gets initialLayout=UNDEFINED, so discard also drops the pre-pass barrier.
+// Only stored (readable) depth survives a pass, so other depth always clears
+static uint32_t _skr_depth_load_flags(const skr_tex_t* opt_depth, skr_clear_ clear) {
+	if (!opt_depth || !(opt_depth->flags & skr_tex_flags_readable)) return 0;
+	bool has_stencil = _skr_format_has_stencil(skr_tex_fmt_to_native(opt_depth->format));
+	return ((clear & skr_clear_depth)                  ? 0 : skr_rp_flag_depth_load)
+	     | ((clear & skr_clear_stencil) || !has_stencil ? 0 : skr_rp_flag_stencil_load);
+}
+
 static VkAttachmentLoadOp _skr_color_load_op(skr_clear_ clear) {
 	if (clear & skr_clear_color)         return VK_ATTACHMENT_LOAD_OP_CLEAR;
 	if (clear & skr_clear_color_discard) return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -355,6 +363,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 		.samples         = color ? color->samples : (depth ? depth->samples : VK_SAMPLE_COUNT_1_BIT),
 		.depth_store_op  = (depth && (depth->flags & skr_tex_flags_readable)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
 		.color_load_op   = _skr_color_load_op(clear),
+		.flags           = _skr_depth_load_flags(depth, clear),
 		.view_mask        = view_mask,
 		.correlation_mask = correlation_mask,
 		.final_color_layout   = (color && (color->flags & skr_tex_flags_readable))
@@ -1246,7 +1255,8 @@ void skr_pass_submit(skr_pass_t* pass) {
 		                     | (pass_tile_shading                     ? skr_rp_flag_tile_shading       : 0)
 		                     | (has_resolve                           ? skr_rp_flag_resolve_subpass    : 0)
 		                     | (has_resolve && pass->postfx_count == 0 && _skr_vk.has_custom_resolve
-		                                                              ? skr_rp_flag_custom_resolve     : 0),
+		                                                              ? skr_rp_flag_custom_resolve     : 0)
+		                     | _skr_depth_load_flags(has_depth ? depth : NULL, pass->clear),
 		.tile_apron          = { (uint8_t)tile_apron[0], (uint8_t)tile_apron[1] },
 		.depth_store_op      = (has_depth && (depth->flags & skr_tex_flags_readable)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
 		.color_load_op       = _skr_color_load_op(pass->clear),

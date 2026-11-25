@@ -38,6 +38,8 @@ typedef enum {
 	                                         // attachment as a tile attachment (neighborhood reads on-tile)
 	skr_rp_flag_resolve_reads_depth= 1 << 5, // Tracked apart from the postfx flag so a depth-free resolve
 	                                         // releases depth from tile memory after the geometry subpass
+	skr_rp_flag_depth_load         = 1 << 6, // Load depth instead of clearing; only set for stored (readable) depth
+	skr_rp_flag_stencil_load       = 1 << 7, // Same, for stencil
 } skr_rp_flag_;
 
 typedef struct {

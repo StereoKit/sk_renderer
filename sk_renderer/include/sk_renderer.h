@@ -377,9 +377,9 @@ typedef enum skr_capability_ {
 typedef enum skr_clear_ {
 	skr_clear_none          = 0,
 	skr_clear_color         = 1 << 0,
-	skr_clear_depth         = 1 << 1,
-	skr_clear_stencil       = 1 << 2,
-	skr_clear_color_discard = 1 << 3, // Start with undefined color instead of loading. Cheapest for an attachment the pass fully covers. Ignored if skr_clear_color is set, and depth has no equivalent, it always clears.
+	skr_clear_depth         = 1 << 1, // Clears depth to clear_depth. Without it, a readable depth keeps its contents; other depth isn't stored between passes, so it clears anyway.
+	skr_clear_stencil       = 1 << 2, // Same rule as depth
+	skr_clear_color_discard = 1 << 3, // Start with undefined color instead of loading. Cheapest for an attachment the pass fully covers. Ignored if skr_clear_color is set.
 	skr_clear_all           = skr_clear_color | skr_clear_depth | skr_clear_stencil,
 } skr_clear_;
 
@@ -679,7 +679,7 @@ typedef struct skr_pass_t {
 	float       clear_depth;
 	uint32_t    clear_stencil;
 	skr_rect_t  viewport;
-	skr_recti_t scissor;            // Also bounds clears and resolves; after a clear or discard, pixels outside it are undefined. Zero = whole target.
+	skr_recti_t scissor;            // Also bounds clears and resolves; after a clear or discard, pixels outside it are undefined, so atlas tiles load color and clear only depth. Zero = whole target.
 	int32_t     view_count;         // Number of views to render (1 = single, 2 = stereo, etc.)
 	bool        views_correlated;  // True if views see the same geometry from different viewpoints
 	                                // (VR stereo). False for cubemap faces or independent layers.

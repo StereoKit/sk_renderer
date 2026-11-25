@@ -724,6 +724,18 @@ typedef enum {
 	_skr_first_output,       // caller's final output, may carry depth
 } _skr_first_;
 
+static VkAttachmentLoadOp _skr_depth_load_op(const skr_pipeline_renderpass_key_t* key, bool stencil) {
+	return key->flags & (stencil ? skr_rp_flag_stencil_load : skr_rp_flag_depth_load)
+		? VK_ATTACHMENT_LOAD_OP_LOAD
+		: VK_ATTACHMENT_LOAD_OP_CLEAR;
+}
+
+static VkAccessFlags _skr_depth_load_access(const skr_pipeline_renderpass_key_t* key) {
+	return key->flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load)
+		? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+		: VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+}
+
 // A LOAD reads the attachment, so prior writes must be made visible to it
 static VkAccessFlags _skr_color_load_access(VkAttachmentLoadOp load_op) {
 	return load_op == VK_ATTACHMENT_LOAD_OP_LOAD
@@ -843,9 +855,9 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.sType          = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
 			.format         = key->depth_format,
 			.samples        = key->samples,
-			.loadOp         = VK_ATTACHMENT_LOAD_OP_CLEAR,
+			.loadOp         = _skr_depth_load_op(key, false),
 			.storeOp        = depth_store,
-			.stencilLoadOp  = has_stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+			.stencilLoadOp  = has_stencil ? _skr_depth_load_op(key, true) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = has_stencil ? depth_store                 : discard_op,
 			.initialLayout  = key->depth_store_op == VK_ATTACHMENT_STORE_OP_STORE
 				? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL  // Readable depth: explicitly transitioned before render pass
@@ -1114,7 +1126,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.srcStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 			.dstStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 			.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-			.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			.dstAccessMask = _skr_depth_load_access(key),
 		};
 	}
 	// External → subpass 0: pooled depth-resolve transient — order its
@@ -1373,9 +1385,9 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		attachments[attachment_count] = (VkAttachmentDescription){
 			.format         = key->depth_format,
 			.samples        = key->samples,
-			.loadOp         = VK_ATTACHMENT_LOAD_OP_CLEAR,
+			.loadOp         = _skr_depth_load_op(key, false),
 			.storeOp        = key->depth_store_op,  // Use the store op from the key (based on readable flag)
-			.stencilLoadOp  = has_stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+			.stencilLoadOp  = has_stencil ? _skr_depth_load_op(key, true) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = has_stencil ? key->depth_store_op         : VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			.initialLayout  = key->depth_store_op == VK_ATTACHMENT_STORE_OP_STORE
 				? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL  // Readable depth: explicitly transitioned before render pass
@@ -1424,7 +1436,7 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		.srcStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 		.dstStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 		.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		.dstAccessMask = _skr_depth_load_access(key),
 	};
 
 	// When finalLayout differs from the in-pass layout, the render pass performs
