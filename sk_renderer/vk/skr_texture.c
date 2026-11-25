@@ -1208,8 +1208,6 @@ void skr_tex_destroy(skr_tex_t* ref_tex) {
 	if (!ref_tex) return;
 
 	_skr_destroy_batch_begin();
-	_skr_destroy_shared_framebuffer(ref_tex->framebuffer);
-	_skr_destroy_shared_framebuffer(ref_tex->framebuffer_depth);
 
 	// Only release from sampler cache if we acquired from it (not YCbCr immutable samplers)
 	if (ref_tex->ycbcr_sampler == VK_NULL_HANDLE) {

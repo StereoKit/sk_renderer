@@ -418,7 +418,7 @@ static inline uint64_t _skr_uid_new(void) { return _skr_add_u64(&_skr_vk.next_ui
 // Internal helpers
 ///////////////////////////////////////////////////////////////////////////////
 
-VkFramebuffer         _skr_create_framebuffer               (VkDevice device, VkRenderPass render_pass, skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve);
+VkFramebuffer         _skr_framebuffer_get                  (VkRenderPass render_pass, const skr_tex_t* const* attachments, uint32_t count, uint32_t width, uint32_t height); // Cached; caller holds the pipeline lock
 VkSampler             _skr_sampler_create_vk                (VkDevice device, skr_tex_sampler_t settings);
 skr_err_              _skr_tex_create_scratch               (const skr_tex_t* template_src, skr_tex_t* out_tex);
 VkDescriptorSetLayout _skr_shader_make_layout               (VkDevice device, bool has_push_descriptors, const sksc_shader_meta_t* meta, skr_stage_ stage_mask, const VkSampler* immutable_samplers, const int32_t* immutable_sampler_slots, int32_t immutable_sampler_count);

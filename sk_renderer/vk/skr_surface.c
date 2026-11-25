@@ -449,10 +449,6 @@ static bool _skr_surface_create_swapchain(VkDevice device, VkPhysicalDevice phys
 		ref_surface->images[i].layer_count       = 1;
 		ref_surface->images[i].aspect_mask       = VK_IMAGE_ASPECT_COLOR_BIT;  // CRITICAL: Must be set!
 		ref_surface->images[i].usage             = swapchain_info.imageUsage;
-		ref_surface->images[i].framebuffer       = VK_NULL_HANDLE;
-		ref_surface->images[i].framebuffer_depth      = VK_NULL_HANDLE;
-		ref_surface->images[i].framebuffer_pass       = VK_NULL_HANDLE;
-		ref_surface->images[i].framebuffer_depth_pass = VK_NULL_HANDLE;
 		ref_surface->images[i].sampler           = VK_NULL_HANDLE;
 		ref_surface->images[i].mem               = (_skr_mem_t){0}; // Swapchain owns memory
 
@@ -571,12 +567,10 @@ void skr_surface_destroy(skr_surface_t* ref_surface) {
 	_skr_surface_wait_presents(ref_surface);
 	VkDevice device = _skr_vk.device;
 
-	// Framebuffers and views reference the swapchain's images, so they go first
+	// Views reference the swapchain's images, so they go first
 	if (ref_surface->images) {
 		for (uint32_t i = 0; i < ref_surface->image_count; i++) {
-			if (ref_surface->images[i].framebuffer       != VK_NULL_HANDLE) vkDestroyFramebuffer(device, ref_surface->images[i].framebuffer,       NULL);
-			if (ref_surface->images[i].framebuffer_depth != VK_NULL_HANDLE) vkDestroyFramebuffer(device, ref_surface->images[i].framebuffer_depth, NULL);
-			if (ref_surface->images[i].view              != VK_NULL_HANDLE) vkDestroyImageView  (device, ref_surface->images[i].view,              NULL);
+			if (ref_surface->images[i].view != VK_NULL_HANDLE) vkDestroyImageView(device, ref_surface->images[i].view, NULL);
 		}
 		_skr_free(ref_surface->images);
 	}
@@ -615,12 +609,9 @@ void skr_surface_resize(skr_surface_t* ref_surface, skr_vec2i_t size) {
 	// its fence has long signaled and this does not block.
 	_skr_surface_wait_presents(ref_surface);
 
-	// Destroy old image views and framebuffers
 	for (uint32_t i = 0; i < ref_surface->image_count; i++) {
 		skr_tex_t* tex = &ref_surface->images[i];
-		if (tex->framebuffer      ) { vkDestroyFramebuffer(_skr_vk.device, tex->framebuffer,       NULL); tex->framebuffer       = VK_NULL_HANDLE; }
-		if (tex->framebuffer_depth) { vkDestroyFramebuffer(_skr_vk.device, tex->framebuffer_depth, NULL); tex->framebuffer_depth = VK_NULL_HANDLE; }
-		if (tex->view             ) { vkDestroyImageView  (_skr_vk.device, tex->view,              NULL); tex->view              = VK_NULL_HANDLE; }
+		if (tex->view) { vkDestroyImageView(_skr_vk.device, tex->view, NULL); tex->view = VK_NULL_HANDLE; }
 	}
 
 	// Recreate swapchain using helper (old swapchain will be destroyed by helper)

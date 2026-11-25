@@ -96,46 +96,15 @@ static uint64_t _skr_gpu_ticks_to_host_ns(uint64_t ticks) {
 	return (uint64_t)((int64_t)_skr_vk.calib_host_ns + (int64_t)delta_ns);
 }
 
-// FNV-1a over attachment view handles. A cached framebuffer must be dropped
-// when any attachment it references is destroyed — the cache target texture
-// can outlive the others (e.g. a swapchain image cache target with recreated
-// color/depth attachments), so the render pass alone under-keys the cache.
-static uint64_t _skr_view_fingerprint(const uint64_t* uids, uint32_t count) {
-	uint64_t hash = 0xcbf29ce484222325ull;
-	for (uint32_t i = 0; i < count; i++) {
-		hash ^= uids[i];
-		hash *= 0x100000001b3ull;
-	}
-	return hash;
-}
-
-static VkFramebuffer _skr_get_or_create_framebuffer(VkDevice device, skr_tex_t* cache_target, VkRenderPass render_pass, skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, bool has_depth) {
-	VkFramebuffer* cached_fb    = has_depth ? &cache_target->framebuffer_depth       : &cache_target->framebuffer;
-	VkRenderPass*  cached_pass  = has_depth ? &cache_target->framebuffer_depth_pass  : &cache_target->framebuffer_pass;
-	uint64_t*      cached_views = has_depth ? &cache_target->framebuffer_depth_views : &cache_target->framebuffer_views;
-
-	uint64_t uids[3];
-	uint32_t uid_count = 0;
-	if (color)       uids[uid_count++] = color->bind_uid;
-	if (depth)       uids[uid_count++] = depth->bind_uid;
-	if (opt_resolve) uids[uid_count++] = opt_resolve->bind_uid;
-	uint64_t fingerprint = _skr_view_fingerprint(uids, uid_count);
-
-	// Check if we have a cached framebuffer for this render pass + attachments
-	if (*cached_fb != VK_NULL_HANDLE && *cached_pass == render_pass && *cached_views == fingerprint) {
-		return *cached_fb;
-	}
-
-	// Destroy old cached framebuffer if render pass or attachments changed
-	if (*cached_fb != VK_NULL_HANDLE) {
-		_skr_destroy_shared_framebuffer(*cached_fb);
-	}
-
-	// Create and cache new framebuffer
-	*cached_fb    = _skr_create_framebuffer(device, render_pass, color, depth, opt_resolve);
-	*cached_pass  = render_pass;
-	*cached_views = fingerprint;
-	return *cached_fb;
+// Attachments in render pass order: color, resolve (MSAA only), depth
+static VkFramebuffer _skr_pass_framebuffer(VkRenderPass render_pass, skr_tex_t* opt_color, skr_tex_t* opt_depth, skr_tex_t* opt_resolve) {
+	const skr_tex_t* texs[3];
+	uint32_t         count = 0;
+	if (opt_color)                                                       texs[count++] = opt_color;
+	if (opt_resolve && opt_color && opt_color->samples > VK_SAMPLE_COUNT_1_BIT) texs[count++] = opt_resolve;
+	if (opt_depth)                                                       texs[count++] = opt_depth;
+	const skr_tex_t* sized = opt_color ? opt_color : opt_depth;
+	return _skr_framebuffer_get(render_pass, texs, count, (uint32_t)sized->size.x, (uint32_t)sized->size.y);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -379,17 +348,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 	VkRenderPass render_pass = _skr_pipeline_get_renderpass(_skr_vk.current_renderpass_idx);
 	if (render_pass == VK_NULL_HANDLE) { _skr_pipeline_unlock(); return; }
 
-	// Determine which texture to use for framebuffer caching
-	// Priority: resolve target (for MSAA) > color > depth
-	skr_tex_t* fb_cache_target = color;
-	if (opt_resolve && rp_key.samples > VK_SAMPLE_COUNT_1_BIT) {
-		fb_cache_target = opt_resolve;  // Use resolve target for MSAA
-	} else if (!color) {
-		fb_cache_target = depth;  // Depth-only pass
-	}
-
-	// Get or create cached framebuffer
-	VkFramebuffer framebuffer = _skr_get_or_create_framebuffer(_skr_vk.device, fb_cache_target, render_pass, color, depth, opt_resolve, depth != NULL);
+	VkFramebuffer framebuffer = _skr_pass_framebuffer(render_pass, color, depth, opt_resolve);
 
 	if (framebuffer == VK_NULL_HANDLE) { _skr_pipeline_unlock(); return; }
 
@@ -736,7 +695,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 		_skr_destroy_private_image_view (temp_view);
 	} else {
 		// Regular 2D: use cached framebuffer
-		framebuffer = _skr_get_or_create_framebuffer(_skr_vk.device, to, render_pass, to, NULL, NULL, false);
+		framebuffer = _skr_pass_framebuffer(render_pass, to, NULL, NULL);
 		if (framebuffer == VK_NULL_HANDLE) {
 			_skr_cmd_release(ctx.cmd);
 			_skr_pipeline_unlock();
@@ -1374,46 +1333,8 @@ void skr_pass_submit(skr_pass_t* pass) {
 		if (!resolve_is_final)
 			fb_texs[fb_count++] = final_output;
 
-		VkImageView fb_attachments[SKR_POSTFX_MAX_ATTACHMENTS];
-		uint64_t    fb_uids       [SKR_POSTFX_MAX_ATTACHMENTS];
-		for (uint32_t i = 0; i < fb_count; i++) {
-			fb_attachments[i] = fb_texs[i]->view;
-			fb_uids       [i] = fb_texs[i]->bind_uid;
-		}
-
-		// Cache framebuffer on final_output when no pooled transients are
-		// attached (common case) — pooled views vary between frames.
-		VkFramebuffer framebuffer  = VK_NULL_HANDLE;
-		bool     cache_fb    = (intermediate_count == 0 && !depth_resolve_tex && !scene_transient);
-		uint64_t fingerprint = _skr_view_fingerprint(fb_uids, fb_count);
-		if (cache_fb && final_output->framebuffer_depth != VK_NULL_HANDLE
-			&& final_output->framebuffer_depth_pass  == render_pass
-			&& final_output->framebuffer_depth_views == fingerprint) {
-			framebuffer = final_output->framebuffer_depth;
-		} else {
-			if (cache_fb && final_output->framebuffer_depth != VK_NULL_HANDLE) {
-				_skr_destroy_shared_framebuffer(final_output->framebuffer_depth);
-				final_output->framebuffer_depth = VK_NULL_HANDLE;
-			}
-			VkResult vr = vkCreateFramebuffer(_skr_vk.device, &(VkFramebufferCreateInfo){
-				.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-				.renderPass      = render_pass,
-				.attachmentCount = fb_count,
-				.pAttachments    = fb_attachments,
-				.width           = render_width,
-				.height          = render_height,
-				.layers          = 1, // multiview: layers=1, view_mask controls
-			}, NULL, &framebuffer);
-			if (vr != VK_SUCCESS) {
-				skr_log(skr_log_critical, "skr_pass_submit: vkCreateFramebuffer: 0x%X", (uint32_t)vr);
-				goto cleanup;
-			}
-			if (cache_fb) {
-				final_output->framebuffer_depth       = framebuffer;
-				final_output->framebuffer_depth_pass  = render_pass;
-				final_output->framebuffer_depth_views = fingerprint;
-			}
-		}
+		VkFramebuffer framebuffer = _skr_framebuffer_get(render_pass, fb_texs, fb_count, render_width, render_height);
+		if (framebuffer == VK_NULL_HANDLE) goto cleanup;
 
 		// Batch pre-pass transitions (same logic as begin_pass)
 		{
@@ -1621,10 +1542,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 		if (use_msaa && resolve && resolve != final_output)
 			_skr_tex_transition_notify_layout(resolve, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-		// Defer-destroy the uncached framebuffer; intermediates return to the
-		// transient pool for reuse by later passes.
-		if (!cache_fb)
-			_skr_destroy_private_framebuffer(framebuffer);
+		// Intermediates return to the transient pool for reuse by later passes
 		for (uint32_t i = 0; i < intermediate_count; i++)
 			_skr_transient_release(intermediates[i]);
 		_skr_transient_release(depth_resolve_tex);

@@ -47,6 +47,20 @@ typedef struct {
 	int32_t                          ref_count;
 } _skr_pipeline_vertformat_slot_t;
 
+// View uids are never reused, so a destroyed attachment can't match, and
+// pooled transients keep their uids, so their framebuffers hit every frame
+#define _SKR_FRAMEBUFFER_CACHE_MAX 64
+#define _SKR_FRAMEBUFFER_MAX_AGE   120 // frames unused before eviction
+typedef struct {
+	VkRenderPass                     render_pass;
+	uint64_t                         uids[SKR_POSTFX_MAX_ATTACHMENTS];
+	uint32_t                         uid_count;
+	uint32_t                         width;
+	uint32_t                         height;
+	VkFramebuffer                    framebuffer;
+	uint64_t                         last_frame;
+} _skr_framebuffer_entry_t;
+
 typedef struct {
 	_skr_pipeline_material_slot_t*     materials;
 	_skr_pipeline_renderpass_slot_t*   renderpasses;
@@ -57,6 +71,7 @@ typedef struct {
 	int32_t                            renderpass_capacity;
 	int32_t                            renderpass_object_capacity;
 	int32_t                            vertformat_capacity;
+	_skr_framebuffer_entry_t           framebuffers[_SKR_FRAMEBUFFER_CACHE_MAX];
 	mtx_t                              mutex;           // Thread safety for cache access
 } _skr_pipeline_cache_t;
 
@@ -172,6 +187,11 @@ void _skr_pipeline_shutdown(void) {
 			}
 		}
 		_skr_free(_skr_pipeline_cache.materials);
+	}
+
+	for (int32_t i = 0; i < _SKR_FRAMEBUFFER_CACHE_MAX; i++) {
+		if (_skr_pipeline_cache.framebuffers[i].framebuffer != VK_NULL_HANDLE)
+			vkDestroyFramebuffer(_skr_vk.device, _skr_pipeline_cache.framebuffers[i].framebuffer, NULL);
 	}
 
 	// Destroy render passes, each handle lives in exactly one object entry
@@ -431,6 +451,13 @@ void _skr_pipeline_unregister_renderpass(int32_t renderpass_idx) {
 		_skr_pipeline_renderpass_object_t* obj = &_skr_pipeline_cache.renderpass_objects[object_idx];
 		obj->ref_count--;
 		if (obj->ref_count <= 0) {
+			// A new pass could reuse the handle value, so its framebuffers go too
+			for (int32_t i = 0; i < _SKR_FRAMEBUFFER_CACHE_MAX; i++) {
+				_skr_framebuffer_entry_t* e = &_skr_pipeline_cache.framebuffers[i];
+				if (e->framebuffer == VK_NULL_HANDLE || e->render_pass != obj->render_pass) continue;
+				_skr_destroy_shared_framebuffer(e->framebuffer);
+				*e = (_skr_framebuffer_entry_t){0};
+			}
 			if (obj->render_pass != VK_NULL_HANDLE)
 				_skr_destroy_shared_render_pass(obj->render_pass);
 			obj->render_pass = VK_NULL_HANDLE;
@@ -1830,49 +1857,54 @@ static VkPipeline _skr_pipeline_create(int32_t material_idx, int32_t renderpass_
 // Framebuffer creation
 ///////////////////////////////////////////////////////////////////////////////
 
-VkFramebuffer _skr_create_framebuffer(VkDevice device, VkRenderPass render_pass, skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve) {
-	VkImageView attachments[3];
-	uint32_t    attachment_count = 0;
-	uint32_t    width            = 1;
-	uint32_t    height           = 1;
-	uint32_t    layers           = 1;
+static void _skr_framebuffer_evict(_skr_framebuffer_entry_t* ref_entry) {
+	_skr_destroy_shared_framebuffer(ref_entry->framebuffer);
+	*ref_entry = (_skr_framebuffer_entry_t){0};
+}
 
-	if (color) {
-		attachments[attachment_count++] = color->view;
-		width                           = color->size.x;
-		height                          = color->size.y;
-		// Multiview renderpasses require layers=1; the view_mask controls
-		// which array layers are rendered to. The image view already covers
-		// all layers, so we always use layers=1 here.
-	}
+// Caller holds the pipeline lock, as every render pass and blit already does
+VkFramebuffer _skr_framebuffer_get(VkRenderPass render_pass, const skr_tex_t* const* attachments, uint32_t count, uint32_t width, uint32_t height) {
+	uint64_t uids[SKR_POSTFX_MAX_ATTACHMENTS];
+	for (uint32_t i = 0; i < count; i++) uids[i] = attachments[i]->bind_uid;
 
-	// Resolve attachment comes after color but before depth
-	if (opt_resolve && color && color->samples > VK_SAMPLE_COUNT_1_BIT) {
-		attachments[attachment_count++] = opt_resolve->view;
-	}
-
-	if (depth) {
-		attachments[attachment_count++] = depth->view;
-		if (width == 1 && height == 1) {
-			width  = depth->size.x;
-			height = depth->size.y;
+	uint64_t                  frame  = _skr_vk.frame;
+	_skr_framebuffer_entry_t* slot   = NULL;
+	_skr_framebuffer_entry_t* oldest = NULL;
+	for (int32_t i = 0; i < _SKR_FRAMEBUFFER_CACHE_MAX; i++) {
+		_skr_framebuffer_entry_t* e = &_skr_pipeline_cache.framebuffers[i];
+		if (e->framebuffer == VK_NULL_HANDLE) { if (!slot) slot = e; continue; }
+		if (e->render_pass == render_pass && e->uid_count == count && e->width == width && e->height == height &&
+		    memcmp(e->uids, uids, count * sizeof(uint64_t)) == 0) {
+			e->last_frame = frame;
+			return e->framebuffer;
 		}
-		// Multiview handles array layers via view_mask, so layers stays 1
+		if (frame - e->last_frame > _SKR_FRAMEBUFFER_MAX_AGE) { _skr_framebuffer_evict(e); if (!slot) slot = e; continue; }
+		if (!oldest || e->last_frame < oldest->last_frame) oldest = e;
 	}
+	if (!slot) { slot = oldest; _skr_framebuffer_evict(slot); }
 
-	VkFramebufferCreateInfo framebuffer_info = {
+	VkImageView views[SKR_POSTFX_MAX_ATTACHMENTS];
+	for (uint32_t i = 0; i < count; i++) views[i] = attachments[i]->view;
+	VkFramebuffer framebuffer;
+	VkResult vr = vkCreateFramebuffer(_skr_vk.device, &(VkFramebufferCreateInfo){
 		.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
 		.renderPass      = render_pass,
-		.attachmentCount = attachment_count,
-		.pAttachments    = attachments,
+		.attachmentCount = count,
+		.pAttachments    = views,
 		.width           = width,
 		.height          = height,
-		.layers          = layers,
-	};
-
-	VkFramebuffer framebuffer;
-	VkResult vr = vkCreateFramebuffer(device, &framebuffer_info, NULL, &framebuffer);
+		.layers          = 1, // multiview covers array layers through the view mask
+	}, NULL, &framebuffer);
 	SKR_VK_CHECK_RET(vr, "vkCreateFramebuffer", VK_NULL_HANDLE);
 
+	*slot = (_skr_framebuffer_entry_t){
+		.render_pass = render_pass,
+		.uid_count   = count,
+		.width       = width,
+		.height      = height,
+		.framebuffer = framebuffer,
+		.last_frame  = frame,
+	};
+	memcpy(slot->uids, uids, count * sizeof(uint64_t));
 	return framebuffer;
 }
