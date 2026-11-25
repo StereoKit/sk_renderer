@@ -187,6 +187,9 @@ typedef struct {
 ///////////////////////////////////////////////////////////////////////////////
 
 // Other threads read generation and the fence under the queue mutex, and a
+#define _SKR_SHARED_POOL_MAX  8
+#define _SKR_SHARED_POOL_SETS 128
+
 // blocking wait holds `waiters` instead, so the owner can only reset or
 // destroy the fence when neither is in progress
 typedef struct {
@@ -195,6 +198,9 @@ typedef struct {
 	skr_destroy_list_t    destroy_list;
 	uint64_t              generation;   // Starts at 1 and never resets, so a stale future can't match a reused slot
 	_skr_atomic(uint32_t) waiters;      // Threads blocked in skr_future_wait on this fence
+	VkDescriptorPool      shared_pools[_SKR_SHARED_POOL_MAX]; // set 0 for the slot's lists, reset when the slot is reused
+	uint32_t              shared_pool_count;
+	uint32_t              shared_pool_cur;
 } _skr_cmd_ring_slot_t;
 
 // skr_future_get_queue's slots, usable from any thread. Futures point at `slot`.
@@ -218,7 +224,6 @@ typedef struct {
 	const _skr_cmd_ring_slot_t* slots;                         // the owning thread's ring, for fence polling
 	skr_buffer_type_            buffer_type;
 	uint32_t                    alignment;
-	uint32_t                    window;                        // bytes every offset must be able to reach
 } _skr_bump_ring_t;
 
 typedef struct skr_bump_result_t {
@@ -285,6 +290,14 @@ typedef struct {
 	mtx_t*                   transfer_queue_mutex;     // Pointer to correct mutex (may alias)
 	mtx_t*                   video_decode_queue_mutex; // Pointer to correct mutex (may alias, NULL if no video decode)
 	VkPipelineCache          pipeline_cache;
+
+	// Descriptor set 0, shared by every graphics pipeline: system and instance data
+	VkDescriptorSetLayout    shared_set_layout;
+	VkDescriptorSetLayout    empty_set_layout;        // set 1 of a split shader with no material binds
+	VkPipelineLayout         shared_pipeline_layout;  // just set 0, for binding it
+	skr_buffer_t             shared_dummy;            // fills set 0 bindings a draw has no data for
+	VkDescriptorPool         shared_dummy_pool;
+	VkDescriptorSet          shared_dummy_set;
 	VkDebugUtilsMessengerEXT debug_messenger;
 	bool                     validation_enabled;
 	bool                     has_push_descriptors;        // VK_KHR_push_descriptor support
@@ -411,6 +424,10 @@ extern _skr_vk_t _skr_vk;
 // reused once an object is destroyed; these never are, so caches key on them.
 static inline uint64_t _skr_uid_new(void) { return _skr_add_u64(&_skr_vk.next_uid, 1) + 1; }
 
+// skshaderc moves system and instance data to set 0 in shaders with these stages
+static inline bool _skr_shader_split(const skr_shader_t* shader) { return shader->vertex_stage.shader != VK_NULL_HANDLE || shader->pixel_stage.shader != VK_NULL_HANDLE; }
+static inline uint32_t _skr_shader_material_set(const skr_shader_t* shader) { return _skr_shader_split(shader) ? SKSC_SET_MATERIAL : SKSC_SET_SHARED; }
+
 ///////////////////////////////////////////////////////////////////////////////
 // Internal helpers
 ///////////////////////////////////////////////////////////////////////////////
@@ -418,7 +435,7 @@ static inline uint64_t _skr_uid_new(void) { return _skr_add_u64(&_skr_vk.next_ui
 VkFramebuffer         _skr_framebuffer_get                  (VkRenderPass render_pass, const skr_tex_t* const* attachments, uint32_t count, uint32_t width, uint32_t height); // Cached; caller holds the pipeline lock
 VkSampler             _skr_sampler_create_vk                (VkDevice device, skr_tex_sampler_t settings);
 skr_err_              _skr_tex_create_scratch               (const skr_tex_t* template_src, skr_tex_t* out_tex);
-VkDescriptorSetLayout _skr_shader_make_layout               (VkDevice device, bool has_push_descriptors, const sksc_shader_meta_t* meta, skr_stage_ stage_mask, const VkSampler* immutable_samplers, const int32_t* immutable_sampler_slots, int32_t immutable_sampler_count);
+VkDescriptorSetLayout _skr_shader_make_layout               (VkDevice device, bool has_push_descriptors, bool split, const sksc_shader_meta_t* meta, skr_stage_ stage_mask, const VkSampler* immutable_samplers, const int32_t* immutable_sampler_slots, int32_t immutable_sampler_count);
 void                  _skr_shader_resolve_spec_constants    (const sksc_shader_meta_t* meta, const skr_spec_constant_t* specs, uint32_t spec_count, uint32_t out_values[SKR_MAX_SPEC_CONSTANTS]);
 const VkSpecializationInfo* _skr_shader_make_spec_info      (const sksc_shader_meta_t* meta, const uint32_t* spec_values, VkSpecializationMapEntry out_entries[SKR_MAX_SPEC_CONSTANTS], VkSpecializationInfo* out_info);
 
@@ -430,7 +447,7 @@ void                  _skr_frame_note_present               (const skr_surface_t
 void                  _skr_binds_init                       (const sksc_shader_meta_t* meta, bool globals, skr_material_bind_t* out_binds); // meta's buffers then resources, nothing bound
 
 // Material descriptor caching. Returns -1 on success, or the failing bind index if a resource is missing.
-int32_t               _skr_material_add_writes              (const skr_material_bind_t* binds, uint32_t bind_ct, skr_stage_ stage_mask, const int32_t* ignore_slots, int32_t ignore_ct, _skr_desc_writes_t* ref_writes);
+int32_t               _skr_material_add_writes              (const skr_material_bind_t* binds, uint32_t bind_ct, skr_stage_ stage_mask, bool split, const int32_t* ignore_slots, int32_t ignore_ct, _skr_desc_writes_t* ref_writes);
 const char*           _skr_material_bind_name               (const sksc_shader_meta_t* meta, int32_t bind_idx);
 
 // Bind pool management
@@ -454,7 +471,6 @@ void                  _skr_sampler_cache_release            (skr_tex_sampler_t s
 void                  _skr_bump_ring_init                   (_skr_bump_ring_t* out_ring, skr_buffer_type_ type, uint32_t alignment, const _skr_cmd_ring_slot_t* slots);
 void                  _skr_bump_ring_destroy                (_skr_bump_ring_t* ref_ring);
 void                  _skr_bump_ring_slot_begin             (_skr_bump_ring_t* ref_ring, uint32_t slot);
-uint32_t              _skr_bump_ring_reserve_window         (_skr_bump_ring_t* ref_ring, uint32_t bytes);
 skr_bump_result_t     _skr_bump_ring_write                  (_skr_bump_ring_t* ref_ring, const void* data, uint32_t size);
 
 // Device memory (skr_memory.c), requested by what it's for rather than by property flags
@@ -525,6 +541,10 @@ void                  _skr_cmd_flush_writes                 (VkCommandBuffer cmd
 #define _SKR_FLUSH_FOR_DRAW_ACCESS   (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
 #define _SKR_FLUSH_FOR_COMPUTE_STAGES (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
 #define _SKR_FLUSH_FOR_COMPUTE_ACCESS (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+void                  _skr_shared_set_init                  (void);
+void                  _skr_shared_set_shutdown              (void);
+VkDescriptorSet       _skr_cmd_shared_set                   (skr_bump_result_t system, uint32_t system_size, skr_bump_result_t instance, uint32_t instance_range);
+void                  _skr_cmd_bind_shared_set              (VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkDescriptorSet set);
 _skr_cmd_ctx_t        _skr_cmd_acquire                      (void);
 void                  _skr_cmd_release                      (VkCommandBuffer buffer);
 
@@ -565,8 +585,8 @@ void                  _skr_destroy_private_desc_set           (VkDescriptorSet s
 void                  _skr_desc_writes_begin                (_skr_desc_writes_t* out_writes, int32_t material_idx);
 void                  _skr_write_buffer                     (_skr_desc_writes_t* ref_writes, uint32_t binding, bool storage, VkBuffer buffer, uint64_t uid, uint32_t offset, uint32_t range);
 void                  _skr_write_image                      (_skr_desc_writes_t* ref_writes, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view, uint64_t uid, VkImageLayout layout);
-bool                  _skr_bind_descriptors                 (VkCommandBuffer cmd, VkPipelineBindPoint bind_point, int32_t bind_start, VkPipelineLayout layout, _skr_desc_layout_t desc_layout, _skr_desc_writes_t* ref_writes);
+bool                  _skr_bind_descriptors                 (VkCommandBuffer cmd, VkPipelineBindPoint bind_point, uint32_t set, int32_t bind_start, VkPipelineLayout layout, _skr_desc_layout_t desc_layout, _skr_desc_writes_t* ref_writes);
 void                  _skr_desc_cache_destroy               (_skr_desc_cache_t* ref_cache);
 void                  _skr_desc_cache_free                  (_skr_desc_cache_t* ref_cache, VkDescriptorSet set, uint8_t pool);
-uint32_t              _skr_shader_dyn_bindings              (const sksc_shader_meta_t* meta, skr_stage_ stage_mask, bool has_push_descriptors, uint32_t out_bindings[3]);
+uint32_t              _skr_shader_dyn_bindings              (const sksc_shader_meta_t* meta, skr_stage_ stage_mask, bool has_push_descriptors, bool split, uint32_t out_bindings[3]);
 uint32_t              _skr_pipeline_get_dyn_bindings        (int32_t material_idx, uint32_t out_bindings[3]);

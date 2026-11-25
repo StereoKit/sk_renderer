@@ -52,7 +52,6 @@ static _skr_bump_t        _bump_storage;
 
 // Most recent system-data allocation, reused by immediate draws
 static uint32_t _system_offset;
-static uint32_t _system_size;
 
 // Per-pass inputs for lowered postfx/resolve stages: on WebGPU, subpass
 // inputs become plain textures, bound from these views. The postfx runner
@@ -283,7 +282,6 @@ void skr_renderer_frame_begin(void) {
 	skr_cmd_begin(); // the frame is a scope, as on Vulkan, so skr_cmd_is_active holds inside it
 	_bump_uniform.used = 0;
 	_bump_storage.used = 0;
-	_system_size       = 0;
 	// Bind ranges and material slots freed last frame are safe to recycle
 	// now — the items that referenced them were encoded before the frame ended
 	_skr_bind_pool_drain();
@@ -501,6 +499,41 @@ static void _skr_bump_ensure(_skr_bump_t* bump, WGPUBufferUsage usage) {
 	_skr_bind_epoch_bump();
 }
 
+static WGPUBindGroupLayout _shared_layout;
+static WGPUBindGroup       _shared_group;
+static uint64_t            _shared_group_epoch;
+
+void _skr_shared_group_init(void) {
+	WGPUBindGroupLayoutEntry entries[2] = {
+		{ .binding = SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,   .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment | WGPUShaderStage_Compute,
+		  .buffer  = { .type = WGPUBufferBindingType_Uniform,         .hasDynamicOffset = true } },
+		{ .binding = SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment | WGPUShaderStage_Compute,
+		  .buffer  = { .type = WGPUBufferBindingType_ReadOnlyStorage, .hasDynamicOffset = true } },
+	};
+	_shared_layout = wgpuDeviceCreateBindGroupLayout(_skr_wgpu.device, &(WGPUBindGroupLayoutDescriptor){ .entryCount = 2, .entries = entries });
+}
+
+WGPUBindGroupLayout _skr_shared_layout(void) { return _shared_layout; }
+
+// Rebuilds only when a bump buffer reallocates. The system binding covers the
+// largest uniform any shader can declare, so no pipeline outgrows it.
+WGPUBindGroup _skr_shared_group(void) {
+	_skr_bump_ensure(&_bump_uniform, WGPUBufferUsage_Uniform);
+	_skr_bump_ensure(&_bump_storage, WGPUBufferUsage_Storage);
+	if (_shared_group && _shared_group_epoch == _skr_bind_epoch()) return _shared_group;
+
+	uint32_t system_size = _skr_wgpu.limits.maxUniformBufferBindingSize;
+	if (system_size == 0 || system_size > _SKR_BUMP_SLACK) system_size = 64 * 1024;
+	WGPUBindGroupEntry entries[2] = {
+		{ .binding = SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,   .buffer = _bump_uniform.buffer, .offset = 0, .size = system_size },
+		{ .binding = SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE, .buffer = _bump_storage.buffer, .offset = 0, .size = _skr_bump_window(&_bump_storage) },
+	};
+	if (_shared_group) wgpuBindGroupRelease(_shared_group);
+	_shared_group       = wgpuDeviceCreateBindGroup(_skr_wgpu.device, &(WGPUBindGroupDescriptor){ .layout = _shared_layout, .entryCount = 2, .entries = entries });
+	_shared_group_epoch = _skr_bind_epoch();
+	return _shared_group;
+}
+
 _skr_bump_slots_t _skr_bump_slots(const sksc_shader_meta_t* meta, uint8_t stage_mask) {
 	if (stage_mask & skr_stage_compute) {
 		return (_skr_bump_slots_t){
@@ -516,36 +549,16 @@ _skr_bump_slots_t _skr_bump_slots(const sksc_shader_meta_t* meta, uint8_t stage_
 	};
 }
 
-// Fills the dynamic-offset array for a draw, ordered by binding number the
-// way SetBindGroup expects. Presence must mirror _skr_bind_layout_create's
-// dynamic entries exactly: declared in meta and visible to stage_mask.
+// The material group's dynamic offsets for a draw. Presence must mirror
+// _skr_bind_layout_create's dynamic entry: declared in meta and visible to stage_mask.
 uint32_t _skr_dynamic_offsets(const sksc_shader_meta_t* meta, uint8_t stage_mask, const _skr_draw_buffers_t* db, uint32_t out_offsets[3]) {
 	_skr_bump_slots_t bump = _skr_bump_slots(meta, stage_mask);
-
-	struct { uint32_t binding, offset; } d[3];
-	uint32_t n = 0;
-	for (uint32_t i = 0; i < meta->buffer_count && n < 3; i++) {
-		if (!(meta->buffers[i].bind.stage_bits & stage_mask)) continue;
-		uint32_t slot = meta->buffers[i].bind.slot;
-		if      (slot == bump.params) { d[n].binding = slot; d[n].offset = db->material_offset; n++; }
-		else if (slot == bump.system) { d[n].binding = slot; d[n].offset = db->system_offset;   n++; }
+	for (uint32_t i = 0; i < meta->buffer_count; i++) {
+		if (!(meta->buffers[i].bind.stage_bits & stage_mask) || meta->buffers[i].bind.slot != bump.params) continue;
+		out_offsets[0] = db->material_offset;
+		return 1;
 	}
-	for (uint32_t i = 0; i < meta->resource_count && n < 3; i++) {
-		if (!(meta->resources[i].bind.stage_bits & stage_mask)) continue;
-		if (meta->resources[i].bind.register_type == skr_register_read_buffer && meta->resources[i].bind.slot == bump.instance) {
-			d[n].binding = bump.instance; d[n].offset = db->instance_offset; n++;
-		}
-	}
-	// Insertion sort by binding — SetBindGroup consumes offsets in
-	// binding-number order of the layout's dynamic entries
-	for (uint32_t i = 1; i < n; i++)
-		for (uint32_t j = i; j > 0 && d[j-1].binding > d[j].binding; j--) {
-			uint32_t tb = d[j].binding, to = d[j].offset;
-			d[j].binding = d[j-1].binding; d[j].offset = d[j-1].offset;
-			d[j-1].binding = tb; d[j-1].offset = to;
-		}
-	for (uint32_t i = 0; i < n; i++) out_offsets[i] = d[i].offset;
-	return n;
+	return 0;
 }
 
 // What a bind reads, globals included
@@ -573,7 +586,7 @@ static uint64_t _skr_bind_key(const skr_material_bind_t* binds, uint32_t bind_co
 	return key;
 }
 
-WGPUBindGroup _skr_build_bind_group_meta(const sksc_shader_meta_t* meta, uint8_t stage_mask, WGPUBindGroupLayout layout, const skr_material_bind_t* binds, uint32_t bind_count) {
+WGPUBindGroup _skr_build_bind_group_meta(const sksc_shader_meta_t* meta, uint8_t stage_mask, bool split, WGPUBindGroupLayout layout, const skr_material_bind_t* binds, uint32_t bind_count) {
 	_skr_bump_slots_t   bump    = _skr_bump_slots(meta, stage_mask);
 	_skr_globals_snap_t globals = _skr_globals_snap();
 
@@ -585,16 +598,12 @@ WGPUBindGroup _skr_build_bind_group_meta(const sksc_shader_meta_t* meta, uint8_t
 		const skr_material_bind_t* bind = &binds[i];
 		uint32_t slot = bind->bind.slot;
 
-		if ((slot == bump.params || slot == bump.system) && bind->bind.register_type == skr_register_constant) {
+		if (split && sksc_bind_is_shared((uint16_t)slot, bind->bind.register_type)) continue;
+		if (slot == bump.params && bind->bind.register_type == skr_register_constant) {
 			_skr_bump_ensure(&_bump_uniform, WGPUBufferUsage_Uniform);
 			uint32_t size = _skr_meta_buffer_size(meta, slot);
 			if (size > 0)
 				entries[entry_count++] = (WGPUBindGroupEntry){ .binding = slot, .buffer = _bump_uniform.buffer, .offset = 0, .size = size };
-			continue;
-		}
-		if (slot == bump.instance && bind->bind.register_type == skr_register_read_buffer) {
-			_skr_bump_ensure(&_bump_storage, WGPUBufferUsage_Storage);
-			entries[entry_count++] = (WGPUBindGroupEntry){ .binding = slot, .buffer = _bump_storage.buffer, .offset = 0, .size = _skr_bump_window(&_bump_storage) };
 			continue;
 		}
 
@@ -671,7 +680,7 @@ WGPUBindGroup _skr_build_bind_group_meta(const sksc_shader_meta_t* meta, uint8_t
 static WGPUBindGroup _skr_build_bind_group(int32_t material_idx, const skr_material_bind_t* binds, uint32_t bind_count) {
 	const _skr_pipeline_material_key_t* key = _skr_pipeline_get_key(material_idx);
 	if (key == NULL || key->shader == NULL) return NULL;
-	return _skr_build_bind_group_meta(&key->shader->meta, (uint8_t)(skr_stage_vertex | skr_stage_pixel), _skr_pipeline_get_bind_layout(material_idx), binds, bind_count);
+	return _skr_build_bind_group_meta(&key->shader->meta, (uint8_t)(skr_stage_vertex | skr_stage_pixel), true, _skr_pipeline_get_bind_layout(material_idx), binds, bind_count);
 }
 
 // One cached bind group per material slice: dynamic offsets carry the
@@ -704,7 +713,7 @@ static WGPUBindGroup _skr_bind_group_get(int32_t material_idx, int32_t bind_star
 
 // Encode one fullscreen-triangle pass: the pipeline's vertex stage generates
 // the triangle from vertex indices, so there's no mesh or vertex buffer
-void _skr_fullscreen_pass(WGPUCommandEncoder encoder, WGPUTextureView target, WGPULoadOp load_op, const skr_recti_t* opt_bounds, WGPURenderPipeline pipeline, WGPUBindGroup bind_group, const uint32_t* dyn_offsets, uint32_t dyn_count) {
+void _skr_fullscreen_pass(WGPUCommandEncoder encoder, WGPUTextureView target, WGPULoadOp load_op, const skr_recti_t* opt_bounds, WGPURenderPipeline pipeline, uint32_t system_offset, WGPUBindGroup bind_group, const uint32_t* dyn_offsets, uint32_t dyn_count) {
 	WGPURenderPassColorAttachment color_attach = {
 		.view       = target,
 		.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
@@ -724,13 +733,22 @@ void _skr_fullscreen_pass(WGPUCommandEncoder encoder, WGPUTextureView target, WG
 		wgpuRenderPassEncoderSetScissorRect(pass, (uint32_t)opt_bounds->x, (uint32_t)opt_bounds->y, (uint32_t)opt_bounds->w, (uint32_t)opt_bounds->h);
 	}
 	wgpuRenderPassEncoderSetPipeline (pass, pipeline);
-	wgpuRenderPassEncoderSetBindGroup(pass, 0, bind_group, dyn_count, dyn_offsets);
+	wgpuRenderPassEncoderSetBindGroup(pass, 0, _skr_shared_group(), 2, (uint32_t[2]){ system_offset, 0 });
+	wgpuRenderPassEncoderSetBindGroup(pass, 1, bind_group, dyn_count, dyn_offsets);
 	wgpuRenderPassEncoderDraw        (pass, 3, 1, 0, 0);
 	wgpuRenderPassEncoderEnd(pass);
 	wgpuRenderPassEncoderRelease(pass);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+
+// Group 0 survives pipeline changes, so it's set once per list on every view
+static void _skr_set_shared_group(uint32_t system_offset, uint32_t instance_offset) {
+	WGPUBindGroup group      = _skr_shared_group();
+	uint32_t      offsets[2] = { system_offset, instance_offset };
+	for (uint32_t v = 0; v < _pass.view_count; v++)
+		wgpuRenderPassEncoderSetBindGroup(_pass.passes[v], 0, group, 2, offsets);
+}
 
 static void _skr_draw_item(const skr_render_item_t* item, const _skr_draw_buffers_t* db) {
 	const _skr_pipeline_material_key_t* key = _skr_pipeline_get_key(item->pipeline_material_idx);
@@ -767,7 +785,7 @@ static void _skr_draw_item(const skr_render_item_t* item, const _skr_draw_buffer
 		bool same_group = !owned && bound->group == bind_group && bound->offset_count == dyn_count
 		               && memcmp(bound->offsets, dyn_offsets, dyn_count * sizeof(uint32_t)) == 0;
 		if (!same_group) {
-			wgpuRenderPassEncoderSetBindGroup(pass, 0, bind_group, dyn_count, dyn_offsets);
+			wgpuRenderPassEncoderSetBindGroup(pass, 1, bind_group, dyn_count, dyn_offsets);
 			bound->group        = owned ? NULL : bind_group;
 			bound->offset_count = dyn_count;
 			memcpy(bound->offsets, dyn_offsets, dyn_count * sizeof(uint32_t));
@@ -798,10 +816,8 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 	if (system_data != NULL && system_data_size > 0) {
 		system_base    = _skr_bump_write(&_bump_uniform, WGPUBufferUsage_Uniform, system_data, system_data_size);
 		_system_offset = system_base;
-		_system_size   = system_data_size;
 	} else {
-		system_base      = _system_offset;
-		system_data_size = _system_size;
+		system_base = _system_offset;
 	}
 	if (list->instance_data_used > 0) {
 		// The whole list binds through one window; a list that outgrows it
@@ -816,14 +832,12 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 		instance_base = _skr_bump_write(&_bump_storage, WGPUBufferUsage_Storage, list->instance_data, list->instance_data_used);
 	}
 
+	_skr_set_shared_group(system_base, instance_base);
 	for (uint32_t i = 0; i < list->count; i++) {
 		const skr_render_item_t* item = &list->items[i];
 		_skr_draw_buffers_t db = {
 			.material_offset = material_base + item->param_data_offset,
 			.material_size   = item->param_buffer_size,
-			.system_offset   = system_base,
-			.system_size     = system_data_size,
-			.instance_offset = instance_base,
 		};
 		_skr_draw_item(item, &db);
 	}
@@ -836,14 +850,12 @@ void skr_renderer_draw_mesh_immediate(skr_mesh_t* mesh, skr_material_t* material
 	if (mesh->vert_type != NULL && mesh->vert_type->pipeline_idx < 0)
 		((skr_vert_type_t*)mesh->vert_type)->pipeline_idx = _skr_pipeline_register_vertformat(mesh->vert_type);
 
-	_skr_draw_buffers_t db = {
-		.system_offset = _system_offset,
-		.system_size   = _system_size,
-	};
+	_skr_draw_buffers_t db = {0};
 	if (material->param_buffer && material->param_buffer_size > 0) {
 		db.material_offset = _skr_bump_write(&_bump_uniform, WGPUBufferUsage_Uniform, material->param_buffer, material->param_buffer_size);
 		db.material_size   = material->param_buffer_size;
 	}
+	_skr_set_shared_group(_system_offset, 0);
 
 	skr_render_item_t item = {0};
 	for (uint32_t i = 0; i < mesh->vertex_buffer_count && i < SKR_MAX_VERTEX_BUFFERS; i++)
@@ -877,10 +889,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 
 	_skr_cmd_submit(); // uploads recorded so far land first
 
-	_skr_draw_buffers_t db = {
-		.system_offset = _system_offset,
-		.system_size   = _system_size,
-	};
+	_skr_draw_buffers_t db = { .system_offset = _system_offset };
 	if (material->param_buffer && material->param_buffer_size > 0) {
 		db.material_offset = _skr_bump_write(&_bump_uniform, WGPUBufferUsage_Uniform, material->param_buffer, material->param_buffer_size);
 		db.material_size   = material->param_buffer_size;
@@ -914,7 +923,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 		if (pipeline == NULL) break;
 
 		WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(_skr_wgpu.device, NULL);
-		_skr_fullscreen_pass(encoder, _skr_tex_layer_view(to, layer), WGPULoadOp_Load, &bounds_px, pipeline, bind_group, dyn_offsets, dyn_count);
+		_skr_fullscreen_pass(encoder, _skr_tex_layer_view(to, layer), WGPULoadOp_Load, &bounds_px, pipeline, db.system_offset, bind_group, dyn_offsets, dyn_count);
 		WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder, NULL);
 		wgpuCommandEncoderRelease(encoder);
 		_skr_queue_submit(1, &cmd);
@@ -1038,7 +1047,6 @@ static bool _skr_lowered_stage(skr_tex_t* target, skr_material_t* material, skr_
 	}
 	if (system_data != NULL && system_data_size > 0) {
 		db.system_offset = _skr_bump_write(&_bump_uniform, WGPUBufferUsage_Uniform, system_data, system_data_size);
-		db.system_size   = system_data_size;
 	}
 
 	skr_pipeline_pass_key_t pass_key = {
@@ -1066,7 +1074,7 @@ static bool _skr_lowered_stage(skr_tex_t* target, skr_material_t* material, skr_
 		WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(_skr_wgpu.device, NULL);
 		// Clear load op: the triangle covers the bounds, and the clear takes
 		// care of anything outside them
-		_skr_fullscreen_pass(encoder, _skr_tex_layer_view(target, layer), WGPULoadOp_Clear, opt_bounds, pipeline, bind_group, dyn_offsets, dyn_count);
+		_skr_fullscreen_pass(encoder, _skr_tex_layer_view(target, layer), WGPULoadOp_Clear, opt_bounds, pipeline, db.system_offset, bind_group, dyn_offsets, dyn_count);
 		WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder, NULL);
 		wgpuCommandEncoderRelease(encoder);
 		wgpuQueueSubmit(_skr_wgpu.queue, 1, &cmd);
@@ -1211,13 +1219,16 @@ void _skr_renderer_sys_shutdown(void) {
 	}
 	memset(&_pass, 0, sizeof(_pass));
 
+	if (_shared_group)        wgpuBindGroupRelease      (_shared_group);
+	if (_shared_layout)       wgpuBindGroupLayoutRelease(_shared_layout);
+	_shared_group  = NULL;
+	_shared_layout = NULL;
 	if (_bump_uniform.buffer) wgpuBufferRelease(_bump_uniform.buffer);
 	if (_bump_storage.buffer) wgpuBufferRelease(_bump_storage.buffer);
 	_skr_mem_track(skr_mem_category_frame, -(int64_t)(_bump_uniform.capacity + (uint64_t)_bump_storage.capacity));
 	memset(&_bump_uniform, 0, sizeof(_bump_uniform));
 	memset(&_bump_storage, 0, sizeof(_bump_storage));
 	_system_offset = 0;
-	_system_size   = 0;
 
 	_skr_globals_reset();
 	_pass_input_color = NULL;

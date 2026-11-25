@@ -173,7 +173,7 @@ void _skr_resolve_spec_constants(const sksc_shader_meta_t* meta, const skr_spec_
 	}
 }
 
-WGPUBindGroupLayout _skr_bind_layout_create(const sksc_shader_meta_t* meta, uint8_t stage_mask) {
+WGPUBindGroupLayout _skr_bind_layout_create(const sksc_shader_meta_t* meta, uint8_t stage_mask, bool split) {
 	WGPUBindGroupLayoutEntry entries[64];
 	uint32_t                 entry_count = 0;
 
@@ -182,11 +182,12 @@ WGPUBindGroupLayout _skr_bind_layout_create(const sksc_shader_meta_t* meta, uint
 	for (uint32_t i = 0; i < meta->buffer_count && entry_count < 64; i++) {
 		uint8_t stages = meta->buffers[i].bind.stage_bits & stage_mask;
 		if (!stages) continue;
+		if (split && sksc_bind_is_shared(meta->buffers[i].bind.slot, meta->buffers[i].bind.register_type)) continue;
 		uint32_t slot = meta->buffers[i].bind.slot;
-		// System + material params come from per-frame bump allocations at a
-		// new offset every frame. Dynamic offsets keep the bind group itself
-		// stable, so one group per material serves every draw and frame.
-		bool dynamic = slot == bump.params || slot == bump.system;
+		// Material params come from per-frame bump allocations at a new offset
+		// every frame. A dynamic offset keeps the bind group itself stable, so
+		// one group per material serves every draw and frame.
+		bool dynamic = slot == bump.params;
 		entries[entry_count++] = (WGPUBindGroupLayoutEntry){
 			.binding    = slot,
 			.visibility = _skr_stage_visibility(stages),
@@ -198,6 +199,7 @@ WGPUBindGroupLayout _skr_bind_layout_create(const sksc_shader_meta_t* meta, uint
 		const sksc_shader_resource_t* res = &meta->resources[i];
 		uint8_t stages = res->bind.stage_bits & stage_mask;
 		if (!stages) continue;
+		if (split && sksc_bind_is_shared(res->bind.slot, res->bind.register_type)) continue;
 
 		WGPUBindGroupLayoutEntry entry = {
 			.binding    = res->bind.slot,
@@ -223,12 +225,7 @@ WGPUBindGroupLayout _skr_bind_layout_create(const sksc_shader_meta_t* meta, uint
 				};
 				break;
 			case skr_register_read_buffer:
-				// Per-draw instance data streams through the storage bump
-				// buffer; a dynamic offset selects each draw's slice
-				entry.buffer = (WGPUBufferBindingLayout){
-					.type             = WGPUBufferBindingType_ReadOnlyStorage,
-					.hasDynamicOffset = res->bind.slot == bump.instance,
-				};
+				entry.buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_ReadOnlyStorage };
 				break;
 			case skr_register_readwrite:
 				entry.buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Storage };
@@ -316,10 +313,11 @@ int32_t _skr_pipeline_register_material(const _skr_pipeline_material_key_t* key)
 	mat->refcount = 1;
 
 	uint8_t stage_mask = (uint8_t)(skr_stage_vertex | skr_stage_pixel);
-	mat->bind_layout = _skr_bind_layout_create(&key->shader->meta, stage_mask);
+	mat->bind_layout = _skr_bind_layout_create(&key->shader->meta, stage_mask, true);
+	WGPUBindGroupLayout groups[2] = { _skr_shared_layout(), mat->bind_layout };
 	WGPUPipelineLayoutDescriptor layout_desc = {
-		.bindGroupLayoutCount = 1,
-		.bindGroupLayouts     = &mat->bind_layout,
+		.bindGroupLayoutCount = 2,
+		.bindGroupLayouts     = groups,
 	};
 	mat->layout = wgpuDeviceCreatePipelineLayout(_skr_wgpu.device, &layout_desc);
 

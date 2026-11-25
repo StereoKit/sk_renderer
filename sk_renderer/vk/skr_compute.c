@@ -83,12 +83,14 @@ skr_err_ skr_compute_create(const skr_shader_t* shader, skr_compute_info_t info,
 	// Must keep producing no dynamic descriptors: skr_compute_execute binds with
 	// zero offsets, and a compute $Global at b0 collides with SKR_BIND_MATERIAL, so
 	// _skr_shader_make_layout would silently make it dynamic.
+	bool split = _skr_shader_split(shader);
 	if (shader->meta.buffer_count > 0 || shader->meta.resource_count > 0) {
 		VkDescriptorSetLayoutBinding bindings[_SKR_DESC_WRITES_MAX];
 		uint32_t binding_count = 0;
 
 		// Add buffer bindings
 		for (uint32_t i = 0; i < shader->meta.buffer_count; i++) {
+			if (split && sksc_bind_is_shared(shader->meta.buffers[i].bind.slot, shader->meta.buffers[i].bind.register_type)) continue;
 			VkDescriptorType desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 			if (shader->meta.buffers[i].bind.register_type == skr_register_readwrite) {
 				desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -105,6 +107,7 @@ skr_err_ skr_compute_create(const skr_shader_t* shader, skr_compute_info_t info,
 
 		// Add resource bindings (textures, storage buffers, and storage images)
 		for (uint32_t i = 0; i < shader->meta.resource_count; i++) {
+			if (split && sksc_bind_is_shared(shader->meta.resources[i].bind.slot, shader->meta.resources[i].bind.register_type)) continue;
 			VkDescriptorType desc_type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 
 			skr_register_ reg_type = shader->meta.resources[i].bind.register_type;
@@ -139,10 +142,12 @@ skr_err_ skr_compute_create(const skr_shader_t* shader, skr_compute_info_t info,
 	}
 
 	// Create pipeline layout
+	bool                  has_set = out_compute->descriptor_layout.handle != VK_NULL_HANDLE;
+	VkDescriptorSetLayout sets[2] = { _skr_vk.shared_set_layout, has_set ? out_compute->descriptor_layout.handle : _skr_vk.empty_set_layout };
 	VkPipelineLayoutCreateInfo pipeline_layout_info = {
 		.sType          = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-		.setLayoutCount = out_compute->descriptor_layout.handle != VK_NULL_HANDLE ? 1 : 0,
-		.pSetLayouts    = out_compute->descriptor_layout.handle != VK_NULL_HANDLE ? &out_compute->descriptor_layout.handle : NULL,
+		.setLayoutCount = split ? 2 : (has_set ? 1 : 0),
+		.pSetLayouts    = split ? sets : &out_compute->descriptor_layout.handle,
 	};
 
 	VkResult vr = vkCreatePipelineLayout(_skr_vk.device, &pipeline_layout_info, NULL, &out_compute->layout);
@@ -436,14 +441,16 @@ static bool _skr_compute_record(const skr_compute_t* compute, const skr_material
 
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute->pipeline);
 
-	int32_t fail_idx = _skr_material_add_writes(binds, bind_count, skr_stage_compute, &global_slot, global_slot >= 0 ? 1 : 0, &desc);
+	bool    split    = _skr_shader_split(compute->shader);
+	int32_t fail_idx = _skr_material_add_writes(binds, bind_count, skr_stage_compute, split, &global_slot, global_slot >= 0 ? 1 : 0, &desc);
 	if (fail_idx >= 0) {
 		skr_log(skr_log_critical, "Compute dispatch missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
 		_skr_cmd_release(cmd);
 		return false;
 	}
 
-	if (_skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute->bind_start, compute->layout, compute->descriptor_layout, &desc)) {
+	if (split) _skr_cmd_bind_shared_set(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _skr_vk.shared_dummy_set);
+	if (_skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _skr_shader_material_set(compute->shader), compute->bind_start, compute->layout, compute->descriptor_layout, &desc)) {
 		_skr_cmd_flush_writes(cmd, _SKR_FLUSH_FOR_COMPUTE_STAGES, _SKR_FLUSH_FOR_COMPUTE_ACCESS);
 		if (opt_indirect) vkCmdDispatchIndirect(cmd, opt_indirect->buffer, 0);
 		else              vkCmdDispatch        (cmd, x, y, z);

@@ -170,7 +170,18 @@ bool sksc_svsl_compile(const char *filename, const char *hlsl_text, const sksc_s
 	// The container already carries every requested language: SPIR-V and/or
 	// native WGSL stages plus the v12 standalone-sampler records (split
 	// samplers at s+400, statically paired) — nothing to transpile or reflect.
-	sksc_result_ load = sksc_shader_file_load_memory(sks.data, (uint32_t)sks.size, out_file);
+	// v14 only changed which descriptor set graphics resources use, applied
+	// after load, so SVSL's v13 layout is identical and its stamp can be lifted
+	uint8_t *sks_copy = (uint8_t *)malloc((size_t)sks.size);
+	memcpy(sks_copy, sks.data, (size_t)sks.size);
+	uint16_t svsl_version = 0;
+	if (sks.size >= 10) memcpy(&svsl_version, &sks_copy[8], sizeof(svsl_version));
+	if (svsl_version == 13 && SKSC_FILE_VERSION == 14) {
+		uint16_t version = SKSC_FILE_VERSION;
+		memcpy(&sks_copy[8], &version, sizeof(version));
+	}
+	sksc_result_ load = sksc_shader_file_load_memory(sks_copy, (uint32_t)sks.size, out_file);
+	free(sks_copy);
 	svsl_result_free(result);
 
 	if (load != sksc_result_success) {

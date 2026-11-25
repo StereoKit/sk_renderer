@@ -456,8 +456,7 @@ void skr_buffer_destroy(skr_buffer_t* ref_buffer) {
 ///////////////////////////////////////////////////////////////////////////////
 // Bump ring, see _skr_bump_ring_t
 
-#define _SKR_BUMP_RING_MIN        (64 * 1024)
-#define _SKR_BUMP_RING_WINDOW_MIN 4096
+#define _SKR_BUMP_RING_MIN (64 * 1024)
 
 void _skr_bump_ring_init(_skr_bump_ring_t* out_ring, skr_buffer_type_ type, uint32_t alignment, const _skr_cmd_ring_slot_t* slots) {
 	*out_ring = (_skr_bump_ring_t){
@@ -471,14 +470,6 @@ void _skr_bump_ring_init(_skr_bump_ring_t* out_ring, skr_buffer_type_ type, uint
 void _skr_bump_ring_destroy(_skr_bump_ring_t* ref_ring) {
 	_skr_buffer_release(&ref_ring->buffer, _skr_buffer_free_now);
 	*ref_ring = (_skr_bump_ring_t){0};
-}
-
-// Widens the range every offset must be able to reach, for callers that bind
-// a fixed window from a varying offset.
-uint32_t _skr_bump_ring_reserve_window(_skr_bump_ring_t* ref_ring, uint32_t bytes) {
-	while (ref_ring->window < bytes)
-		ref_ring->window = ref_ring->window == 0 ? _SKR_BUMP_RING_WINDOW_MIN : ref_ring->window * 2;
-	return ref_ring->window;
 }
 
 void _skr_bump_ring_slot_begin(_skr_bump_ring_t* ref_ring, uint32_t slot) {
@@ -537,15 +528,12 @@ skr_bump_result_t _skr_bump_ring_write(_skr_bump_ring_t* ref_ring, const void* d
 	skr_bump_result_t result = {0};
 	if (size == 0) return result;
 
-	// Every offset must be able to reach `window` bytes without running off
-	// the end, since dynamic descriptors bind that range from any offset
-	uint32_t reach = size > ref_ring->window ? size : ref_ring->window;
-	if (ref_ring->capacity < reach && !_skr_bump_ring_grow(ref_ring, reach)) return result;
+	if (ref_ring->capacity < size && !_skr_bump_ring_grow(ref_ring, size)) return result;
 
 	for (int32_t attempt = 0; ; attempt++) {
 		uint64_t pos    = (ref_ring->head + ref_ring->alignment - 1) & ~(uint64_t)(ref_ring->alignment - 1);
 		uint32_t offset = (uint32_t)(pos % ref_ring->capacity);
-		if (offset + reach > ref_ring->capacity) { // never straddle the end
+		if (offset + size > ref_ring->capacity) { // never straddle the end
 			pos   += ref_ring->capacity - offset;
 			offset = 0;
 		}

@@ -101,7 +101,7 @@ static inline bool _skr_pipeline_is_real(VkPipeline p) {
 ///////////////////////////////////////////////////////////////////////////////
 
 static VkRenderPass     _skr_pipeline_create_renderpass(const skr_pipeline_renderpass_key_t* key);
-static VkPipelineLayout _skr_pipeline_create_layout    (VkDescriptorSetLayout descriptor_layout);
+static VkPipelineLayout _skr_pipeline_create_layout    (VkDescriptorSetLayout descriptor_layout, bool split);
 static VkPipeline       _skr_pipeline_create           (int32_t material_idx, int32_t renderpass_idx, int32_t vertformat_idx);
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -271,9 +271,10 @@ int32_t _skr_pipeline_register_material(const _skr_pipeline_material_key_t* key)
 	// Register new material
 	_skr_pipeline_cache.materials[free_slot].key                      = *key;
 	_skr_pipeline_cache.materials[free_slot].descriptor_layout.uid    = _skr_uid_new();
-	_skr_pipeline_cache.materials[free_slot].descriptor_layout.handle = _skr_shader_make_layout(_skr_vk.device, _skr_vk.has_push_descriptors, &key->shader->meta, stage_mask, key->immutable_samplers, key->immutable_sampler_slots, key->immutable_sampler_count);
-	_skr_pipeline_cache.materials[free_slot].layout                   = _skr_pipeline_create_layout(_skr_pipeline_cache.materials[free_slot].descriptor_layout.handle);
-	_skr_pipeline_cache.materials[free_slot].dyn_count                = _skr_shader_dyn_bindings(&key->shader->meta, stage_mask, _skr_vk.has_push_descriptors, _skr_pipeline_cache.materials[free_slot].dyn_bindings);
+	bool       split      = _skr_shader_split(key->shader);
+	_skr_pipeline_cache.materials[free_slot].descriptor_layout.handle = _skr_shader_make_layout(_skr_vk.device, _skr_vk.has_push_descriptors, split, &key->shader->meta, stage_mask, key->immutable_samplers, key->immutable_sampler_slots, key->immutable_sampler_count);
+	_skr_pipeline_cache.materials[free_slot].layout                   = _skr_pipeline_create_layout(_skr_pipeline_cache.materials[free_slot].descriptor_layout.handle, split);
+	_skr_pipeline_cache.materials[free_slot].dyn_count                = _skr_shader_dyn_bindings(&key->shader->meta, stage_mask, _skr_vk.has_push_descriptors, split, _skr_pipeline_cache.materials[free_slot].dyn_bindings);
 	_skr_pipeline_cache.materials[free_slot].ref_count                = 1;
 
 	// Generate and set debug name for pipeline layout
@@ -1535,11 +1536,12 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	return render_pass;
 }
 
-static VkPipelineLayout _skr_pipeline_create_layout(VkDescriptorSetLayout descriptor_layout) {
+static VkPipelineLayout _skr_pipeline_create_layout(VkDescriptorSetLayout descriptor_layout, bool split) {
+	VkDescriptorSetLayout sets[2] = { _skr_vk.shared_set_layout, descriptor_layout != VK_NULL_HANDLE ? descriptor_layout : _skr_vk.empty_set_layout };
 	VkPipelineLayoutCreateInfo layout_info = {
 		.sType          = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-		.setLayoutCount = descriptor_layout != VK_NULL_HANDLE ? 1 : 0,
-		.pSetLayouts    = descriptor_layout != VK_NULL_HANDLE ? &descriptor_layout : NULL,
+		.setLayoutCount = split ? 2 : (descriptor_layout != VK_NULL_HANDLE ? 1 : 0),
+		.pSetLayouts    = split ? sets : &descriptor_layout,
 	};
 
 	VkPipelineLayout layout;

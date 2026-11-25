@@ -1615,14 +1615,16 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 			bind_source.slot,                                             // Source view (per-mip, handled above)
 			bind_dst.slot                                                 // Destination view (per-mip, handled above)
 		};
-		int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, skr_stage_compute, ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
+		bool    split    = _skr_shader_split(material->key.shader);
+		int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, skr_stage_compute, split, ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
 		if (fail_idx >= 0) {
 			const sksc_shader_meta_t* meta = &material->key.shader->meta;
 			skr_log(skr_log_critical, "Mipmap generation missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
 			continue;
 		}
 
-		if (_skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, material->bind_start, layout, desc_layout, &desc))
+		if (split) _skr_cmd_bind_shared_set(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _skr_vk.shared_dummy_set);
+		if (_skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _skr_shader_material_set(material->key.shader), material->bind_start, layout, desc_layout, &desc))
 			vkCmdDispatch(ctx.cmd, ((uint32_t)mip_dims.x + 7) / 8, ((uint32_t)mip_dims.y + 7) / 8, ref_tex->layer_count);
 
 		// Make this mip's writes visible: the next iteration samples it in
@@ -1850,7 +1852,7 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 			SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,  // Already handled above
 			bind_source.slot                                               // Source texture (per-mip, handled above)
 		};
-		int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
+		int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
 		if (fail_idx >= 0) {
 			const sksc_shader_meta_t* meta = &material->key.shader->meta;
 			skr_log(skr_log_critical, "Mipmap generation missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
@@ -1914,7 +1916,8 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 			vkCmdSetViewport (ctx.cmd, 0, 1, &(VkViewport){0, (float)mip_height, (float)mip_width, -(float)mip_height, 0.0f, 1.0f});
 			vkCmdSetScissor  (ctx.cmd, 0, 1, &(VkRect2D  ){{0, 0}, {mip_width, mip_height}});
 
-			bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, material->bind_start,
+			_skr_cmd_bind_shared_set(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _skr_vk.shared_dummy_set);
+			bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, material->bind_start,
 				_skr_pipeline_get_layout           (material->pipeline_material_idx),
 				_skr_pipeline_get_descriptor_layout(material->pipeline_material_idx), &desc);
 			if (bound) vkCmdDraw(ctx.cmd, 3, 1, 0, 0);  // Single instance, multiview broadcasts across layers

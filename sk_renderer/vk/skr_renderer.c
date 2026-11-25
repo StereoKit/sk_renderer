@@ -479,7 +479,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 	// Sources are at rest, which is their sampling layout. A partial blit loads the target.
 	if (!is_full_blit) _skr_tex_init(ctx.cmd, to);
 
-	int32_t fail_idx = _skr_material_add_writes(mat_binds, material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
+	int32_t fail_idx = _skr_material_add_writes(mat_binds, material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
 	if (fail_idx >= 0) {
 		_skr_cmd_release(ctx.cmd);
 		_skr_pipeline_unlock();
@@ -554,7 +554,8 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 			vkCmdSetViewport (ctx.cmd, 0, 1, &(VkViewport){(float)bounds_px.x, (float)(bounds_px.y + height), (float)width, -(float)height, 0.0f, 1.0f});
 			vkCmdSetScissor  (ctx.cmd, 0, 1, &(VkRect2D  ){{bounds_px.x, bounds_px.y}, {width, height}});
 
-			bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, material->bind_start,
+			_skr_cmd_bind_shared_set(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _skr_vk.shared_dummy_set);
+			bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, material->bind_start,
 			                      _skr_pipeline_get_layout           (material->pipeline_material_idx),
 			                      _skr_pipeline_get_descriptor_layout(material->pipeline_material_idx), &desc);
 			if (bound) vkCmdDraw(ctx.cmd, 3, 1, 0, 0);  // Single instance, multiview broadcasts across layers
@@ -586,7 +587,8 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 			vkCmdSetViewport (ctx.cmd, 0, 1, &(VkViewport){(float)bounds_px.x, (float)(bounds_px.y + height), (float)width, -(float)height, 0.0f, 1.0f});
 			vkCmdSetScissor  (ctx.cmd, 0, 1, &(VkRect2D  ){{bounds_px.x, bounds_px.y}, {width, height}});
 
-			bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, material->bind_start,
+			_skr_cmd_bind_shared_set(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _skr_vk.shared_dummy_set);
+			bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, material->bind_start,
 			                      _skr_pipeline_get_layout           (material->pipeline_material_idx),
 			                      _skr_pipeline_get_descriptor_layout(material->pipeline_material_idx), &desc);
 			if (bound) vkCmdDraw(ctx.cmd, 3, 1, 0, 0);
@@ -604,29 +606,16 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 
 // The instance buffer binds the whole list; each draw reaches its own run
 // through firstInstance rather than a per-draw descriptor offset.
-static bool _skr_list_bind_descriptors(const _skr_cmd_ctx_t* ctx, const skr_render_item_t* item,
-                                       skr_bump_result_t material_bump,
-                                       skr_bump_result_t system_bump,   uint32_t system_data_size,
-                                       skr_bump_result_t instance_bump, uint32_t instance_range) {
+static bool _skr_list_bind_descriptors(const _skr_cmd_ctx_t* ctx, const skr_render_item_t* item, skr_bump_result_t material_bump) {
 	_skr_desc_writes_t desc;
 	_skr_desc_writes_begin(&desc, item->pipeline_material_idx);
 
 	if (item->param_buffer_size > 0 && material_bump.buffer)
 		_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, material_bump.buffer, material_bump.uid, material_bump.offset + item->param_data_offset, item->param_buffer_size);
-	if ((item->flags & skr_item_flag_system_buffer) && system_bump.buffer)
-		_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,   false, system_bump.buffer,   system_bump.uid, system_bump.offset,   system_data_size);
-	if ((item->flags & skr_item_flag_instance_buffer) && instance_bump.buffer)
-		_skr_write_buffer(&desc, SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE, true,  instance_bump.buffer, instance_bump.uid, instance_bump.offset, instance_range);
 
-	// Anything else at the instance register, like a Texture2D, binds normally
-	const int32_t ignore_slots[] = {
-		SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,
-		SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,
-		SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE };
-	int32_t ignore_ct = (item->flags & skr_item_flag_instance_buffer) ? 3 : 2;
-
-	const skr_material_bind_t* binds = _skr_bind_pool_get(item->bind_start);
-	int32_t fail_idx = _skr_material_add_writes(binds, item->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, ignore_ct, &desc);
+	const int32_t              ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
+	const skr_material_bind_t* binds          = _skr_bind_pool_get(item->bind_start);
+	int32_t fail_idx = _skr_material_add_writes(binds, item->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, &desc);
 	if (fail_idx >= 0) {
 		int32_t       slot = binds[fail_idx].bind.slot;
 		skr_register_ type = (skr_register_)binds[fail_idx].bind.register_type;
@@ -645,7 +634,7 @@ static bool _skr_list_bind_descriptors(const _skr_cmd_ctx_t* ctx, const skr_rend
 		return false;
 	}
 
-	return _skr_bind_descriptors(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, item->bind_start,
+	return _skr_bind_descriptors(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, item->bind_start,
 		_skr_pipeline_get_layout           (item->pipeline_material_idx),
 		_skr_pipeline_get_descriptor_layout(item->pipeline_material_idx), &desc);
 }
@@ -683,16 +672,10 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 	if (list->material_data_used > 0) {
 		material_bump = _skr_bump_ring_write(ctx.const_ring, list->material_data, list->material_data_used);
 	}
-	// A cached set bakes the range in, so the pool path binds the ring's window
-	// instead of this list's size; the ring keeps that much reachable from every
-	// offset it hands out.
-	uint32_t instance_range = 0;
 	if (list->instance_data_used > 0) {
-		uint32_t window = _skr_vk.has_push_descriptors ? 0 : _skr_bump_ring_reserve_window(ctx.storage_ring, list->instance_data_used);
-		instance_bump   = _skr_bump_ring_write(ctx.storage_ring, list->instance_data, list->instance_data_used);
-		if (instance_bump.buffer)
-			instance_range = _skr_vk.has_push_descriptors ? list->instance_data_used : window;
+		instance_bump = _skr_bump_ring_write(ctx.storage_ring, list->instance_data, list->instance_data_used);
 	}
+	_skr_cmd_bind_shared_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _skr_cmd_shared_set(system_bump, system_data_size, instance_bump, list->instance_data_used));
 
 	// Descriptors only change with the material slice, and the list is sorted
 	// by material, so most batches go straight to the draw
@@ -744,7 +727,7 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 		               && bound_material_idx == item->pipeline_material_idx
 		               && bound_param_offset == item->param_data_offset;
 		if (!same_binds) {
-			if (!_skr_list_bind_descriptors(&ctx, item, material_bump, system_bump, system_data_size, instance_bump, instance_range)) {
+			if (!_skr_list_bind_descriptors(&ctx, item, material_bump)) {
 				bound_bind_start = -1;
 				i += batch_count;
 				continue;
@@ -809,24 +792,21 @@ void skr_renderer_draw_mesh_immediate(skr_mesh_t* mesh, skr_material_t* material
 			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, material_bump.buffer, material_bump.uid, material_bump.offset, material->param_buffer_size);
 	}
 
-	// No system buffer or instance buffer for immediate draws
-	const int32_t ignore_slots[] = {
-		SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,
-		SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,
-		SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE };
-	int32_t ignore_ct = material->instance_buffer_stride > 0 ? 3 : 2;
+	const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
 
 	// Add material texture and buffer bindings
 	const sksc_shader_meta_t* meta = &material->key.shader->meta;
 
-	int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, ignore_ct, &desc);
+	int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, &desc);
 	if (fail_idx >= 0) {
 		skr_log(skr_log_critical, "Immediate draw missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
 		_skr_cmd_release(cmd);
 		return;
 	}
 
-	bool bound = _skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, material->bind_start,
+	// Immediate draws have no system or instance data
+	_skr_cmd_bind_shared_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _skr_vk.shared_dummy_set);
+	bool bound = _skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, material->bind_start,
 	                                   _skr_pipeline_get_layout           (material->pipeline_material_idx),
 	                                   _skr_pipeline_get_descriptor_layout(material->pipeline_material_idx), &desc);
 	if (!bound) {
@@ -926,25 +906,17 @@ static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material
 			_skr_write_buffer(out_writes, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, param_bump.buffer, param_bump.uid, param_bump.offset, mat->param_buffer_size);
 	}
 
-	// System data buffer, the same per-pass data the geometry draws get, so
-	// postfx shaders can use view/projection matrices and friends.
-	if (mat->has_system_buffer && system_data && system_data_size > 0) {
-		skr_bump_result_t system_bump = _skr_bump_ring_write(ctx->const_ring, system_data, system_data_size);
-		if (system_bump.buffer)
-			_skr_write_buffer(out_writes, SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM, false, system_bump.buffer, system_bump.uid, system_bump.offset, system_data_size);
-	}
+	// The geometry draws' system data, so postfx can use view/projection matrices and friends
+	skr_bump_result_t system_bump = {0};
+	if (mat->has_system_buffer && system_data && system_data_size > 0)
+		system_bump = _skr_bump_ring_write(ctx->const_ring, system_data, system_data_size);
+	VkDescriptorSet shared = system_bump.buffer
+		? _skr_cmd_shared_set(system_bump, system_data_size, (skr_bump_result_t){0}, 0)
+		: _skr_vk.shared_dummy_set;
+	_skr_cmd_bind_shared_set(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shared);
 
-	// Material texture/buffer/input attachment binds. The instance buffer is
-	// ignored like the draw path does — shader includes may declare it even
-	// though a fullscreen subpass never reads instances.
-	const int32_t ignore_slots[] = {
-		SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL,
-		SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,
-		SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE };
-
-	return _skr_material_add_writes(binds, mat->bind_count,
-		(skr_stage_)(skr_stage_vertex | skr_stage_pixel),
-		ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), out_writes);
+	const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
+	return _skr_material_add_writes(binds, mat->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, out_writes);
 }
 
 void skr_pass_submit(skr_pass_t* pass) {
@@ -1322,7 +1294,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 				vkCmdSetViewport (ctx.cmd, 0, 1, &(VkViewport){fx_viewport.x, fx_viewport.y + fx_viewport.h, fx_viewport.w, -fx_viewport.h, 0.0f, 1.0f});
 				vkCmdSetScissor  (ctx.cmd, 0, 1, &(VkRect2D  ){{fx_scissor.x, fx_scissor.y}, {(uint32_t)fx_scissor.w, (uint32_t)fx_scissor.h}});
 
-				bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, resolve_mat->bind_start,
+				bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, resolve_mat->bind_start,
 				                      _skr_pipeline_get_layout           (resolve_mat->pipeline_material_idx),
 				                      _skr_pipeline_get_descriptor_layout(resolve_mat->pipeline_material_idx), &desc);
 				if (bound) vkCmdDraw(ctx.cmd, 3, 1, 0, 0);
@@ -1372,7 +1344,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 				vkCmdSetViewport (ctx.cmd, 0, 1, &(VkViewport){fx_viewport.x, fx_viewport.y + fx_viewport.h, fx_viewport.w, -fx_viewport.h, 0.0f, 1.0f});
 				vkCmdSetScissor  (ctx.cmd, 0, 1, &(VkRect2D  ){{fx_scissor.x, fx_scissor.y}, {(uint32_t)fx_scissor.w, (uint32_t)fx_scissor.h}});
 
-				bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postfx_mat->bind_start,
+				bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, postfx_mat->bind_start,
 				                      _skr_pipeline_get_layout           (postfx_mat->pipeline_material_idx),
 				                      _skr_pipeline_get_descriptor_layout(postfx_mat->pipeline_material_idx), &desc);
 				if (bound) vkCmdDraw(ctx.cmd, 3, 1, 0, 0);

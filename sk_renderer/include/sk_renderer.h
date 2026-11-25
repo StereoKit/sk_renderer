@@ -544,10 +544,6 @@ typedef struct skr_device_create_info_t {
 typedef void* (*skr_device_create_callback_t)(skr_device_create_info_t* create_info, void* user_data);
 #endif // SKR_VK
 
-// Shader registers sk_renderer fills itself on every draw
-#define SKR_BIND_MATERIAL  0 // b0: the material's parameters ($Globals)
-#define SKR_BIND_SYSTEM    1 // b1: a pass's system data, see skr_pass_draw_t
-#define SKR_BIND_INSTANCE 12 // t12: a StructuredBuffer of per-instance data
 
 typedef struct skr_settings_t {
 	const char*  app_name;

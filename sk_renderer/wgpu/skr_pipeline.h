@@ -41,7 +41,7 @@ WGPURenderPipeline  _skr_pipeline_get            (int32_t material_idx, const sk
 WGPUBindGroupLayout _skr_pipeline_get_bind_layout(int32_t material_idx);
 
 // Bind group layout straight from shader meta — also used by compute
-WGPUBindGroupLayout _skr_bind_layout_create(const sksc_shader_meta_t* meta, uint8_t stage_mask);
+WGPUBindGroupLayout _skr_bind_layout_create(const sksc_shader_meta_t* meta, uint8_t stage_mask, bool split);
 
 // The registered material's key (shader/meta access for draw-time binding)
 const _skr_pipeline_material_key_t* _skr_pipeline_get_key(int32_t material_idx);

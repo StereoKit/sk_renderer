@@ -832,7 +832,7 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 				.aspect          = WGPUTextureAspect_All,
 			};
 			WGPUTextureView dst_view = wgpuTextureCreateView(ref_tex->texture, &dst_desc);
-			_skr_fullscreen_pass(encoder, dst_view, WGPULoadOp_Clear, NULL, pipeline, bind_group, dyn_offsets, dyn_count);
+			_skr_fullscreen_pass(encoder, dst_view, WGPULoadOp_Clear, NULL, pipeline, 0, bind_group, dyn_offsets, dyn_count);
 			wgpuTextureViewRelease(dst_view);
 		}
 		wgpuBindGroupRelease(bind_group);

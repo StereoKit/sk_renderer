@@ -205,6 +205,7 @@ bool skr_init(skr_settings_t settings) {
 	// Set up registry/pool locks while still single-threaded
 	_skr_pipeline_init();
 	_skr_material_sys_init();
+	_skr_shared_group_init();
 
 	_skr_wgpu.initialized = true;
 	_skr_future_open();

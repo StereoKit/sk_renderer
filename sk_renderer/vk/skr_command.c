@@ -40,6 +40,8 @@ void _skr_cmd_shutdown(void) {
 			_skr_destroy_list_execute(&thread->cmd_ring[c].destroy_list, &thread->desc_cache);
 			_skr_free(thread->cmd_ring[c].destroy_list.items);
 			vkDestroyFence(_skr_vk.device, thread->cmd_ring[c].fence, NULL);
+			for (uint32_t p = 0; p < thread->cmd_ring[c].shared_pool_count; p++)
+				vkDestroyDescriptorPool(_skr_vk.device, thread->cmd_ring[c].shared_pools[p], NULL);
 		}
 		_skr_destroy_list_execute(&thread->shared_open, &thread->desc_cache);
 		_skr_free(thread->shared_open.items);
@@ -178,6 +180,12 @@ void skr_thread_shutdown(void) {
 		_skr_free(thread->cmd_ring[c].destroy_list.items);
 	}
 	_skr_desc_cache_destroy(&thread->desc_cache); // after the lists, which free sets into it
+	for (uint32_t c = 0; c < skr_MAX_COMMAND_RING; c++) {
+		for (uint32_t p = 0; p < thread->cmd_ring[c].shared_pool_count; p++)
+			vkDestroyDescriptorPool(_skr_vk.device, thread->cmd_ring[c].shared_pools[p], NULL);
+		thread->cmd_ring[c].shared_pool_count = 0;
+		thread->cmd_ring[c].shared_pool_cur   = 0;
+	}
 
 	// Shared destroys may still be bound in the frame, so they stay pending,
 	// and blocks stamped with these fences lose the stamp before the fences go
@@ -242,6 +250,9 @@ static _skr_cmd_ring_slot_t *_skr_cmd_ring_begin(_skr_vk_thread_t* ref_pool) {
 		_skr_destroy_list_execute(&slot->destroy_list, &ref_pool->desc_cache);
 		_skr_cmd_slot_retire(slot, false);
 		vkResetCommandBuffer(slot->cmd, 0);
+		for (uint32_t p = 0; p < slot->shared_pool_count; p++)
+			vkResetDescriptorPool(_skr_vk.device, slot->shared_pools[p], 0);
+		slot->shared_pool_cur = 0;
 	} else {
 		vkAllocateCommandBuffers(_skr_vk.device, &(VkCommandBufferAllocateInfo){
 			.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -456,11 +467,11 @@ static bool _skr_desc_cache_alloc(_skr_desc_cache_t* ref_cache, VkDescriptorSetL
 	return true;
 }
 
-bool _skr_bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, int32_t bind_start, VkPipelineLayout layout, _skr_desc_layout_t desc_layout, _skr_desc_writes_t* ref_writes) {
+bool _skr_bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, uint32_t set, int32_t bind_start, VkPipelineLayout layout, _skr_desc_layout_t desc_layout, _skr_desc_writes_t* ref_writes) {
 	if (ref_writes->write_ct == 0) return true;
 
 	if (_skr_vk.has_push_descriptors) {
-		vkCmdPushDescriptorSetKHR(cmd, bind_point, layout, 0, ref_writes->write_ct, ref_writes->writes);
+		vkCmdPushDescriptorSetKHR(cmd, bind_point, layout, set, ref_writes->write_ct, ref_writes->writes);
 		return true;
 	}
 
@@ -488,7 +499,7 @@ bool _skr_bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, 
 		vkUpdateDescriptorSets(_skr_vk.device, ref_writes->write_ct, ref_writes->writes, 0, NULL);
 		entry->hash = hash;
 	}
-	vkCmdBindDescriptorSets(cmd, bind_point, layout, 0, 1, &entry->set, ref_writes->dyn.count, ref_writes->dyn.offsets);
+	vkCmdBindDescriptorSets(cmd, bind_point, layout, set, 1, &entry->set, ref_writes->dyn.count, ref_writes->dyn.offsets);
 	return true;
 }
 
@@ -544,6 +555,119 @@ _skr_cmd_ctx_t _skr_cmd_acquire(void) {
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+
+///////////////////////////////////////////////////////////////////////////////
+// Descriptor set 0
+///////////////////////////////////////////////////////////////////////////////
+
+static void _skr_shared_set_write(VkDescriptorSet set, VkBuffer system, uint32_t system_offset, uint32_t system_range, VkBuffer instance, uint32_t instance_offset, uint32_t instance_range) {
+	VkDescriptorBufferInfo infos[2] = {
+		{ system,   system_offset,   system_range   },
+		{ instance, instance_offset, instance_range },
+	};
+	VkWriteDescriptorSet writes[2] = {
+		{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,   .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &infos[0] },
+		{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[1] },
+	};
+	vkUpdateDescriptorSets(_skr_vk.device, 2, writes, 0, NULL);
+}
+
+static VkDescriptorPool _skr_shared_pool_create(uint32_t sets) {
+	VkDescriptorPoolSize sizes[2] = {
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sets },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets },
+	};
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	vkCreateDescriptorPool(_skr_vk.device, &(VkDescriptorPoolCreateInfo){
+		.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		.maxSets       = sets,
+		.poolSizeCount = 2,
+		.pPoolSizes    = sizes,
+	}, NULL, &pool);
+	return pool;
+}
+
+#define _SKR_SHARED_DUMMY_SIZE 256
+
+void _skr_shared_set_init(void) {
+	VkDescriptorSetLayoutBinding bindings[2] = {
+		{ SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM,   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+		{ SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+	};
+	vkCreateDescriptorSetLayout(_skr_vk.device, &(VkDescriptorSetLayoutCreateInfo){
+		.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.bindingCount = 2,
+		.pBindings    = bindings,
+	}, NULL, &_skr_vk.shared_set_layout);
+	vkCreateDescriptorSetLayout(_skr_vk.device, &(VkDescriptorSetLayoutCreateInfo){
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+	}, NULL, &_skr_vk.empty_set_layout);
+	vkCreatePipelineLayout(_skr_vk.device, &(VkPipelineLayoutCreateInfo){
+		.sType          = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		.setLayoutCount = 1,
+		.pSetLayouts    = &_skr_vk.shared_set_layout,
+	}, NULL, &_skr_vk.shared_pipeline_layout);
+	_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, (uint64_t)_skr_vk.shared_set_layout, "shared_set_layout");
+
+	uint8_t zeros[_SKR_SHARED_DUMMY_SIZE] = {0};
+	skr_buffer_create(zeros, 1, sizeof(zeros), (skr_buffer_type_)(skr_buffer_type_constant | skr_buffer_type_storage), skr_use_static, &_skr_vk.shared_dummy);
+	skr_buffer_set_name(&_skr_vk.shared_dummy, "shared_dummy");
+
+	_skr_vk.shared_dummy_pool = _skr_shared_pool_create(1);
+	vkAllocateDescriptorSets(_skr_vk.device, &(VkDescriptorSetAllocateInfo){
+		.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool     = _skr_vk.shared_dummy_pool,
+		.descriptorSetCount = 1,
+		.pSetLayouts        = &_skr_vk.shared_set_layout,
+	}, &_skr_vk.shared_dummy_set);
+	_skr_shared_set_write(_skr_vk.shared_dummy_set,
+		_skr_vk.shared_dummy.buffer, 0, _SKR_SHARED_DUMMY_SIZE,
+		_skr_vk.shared_dummy.buffer, 0, _SKR_SHARED_DUMMY_SIZE);
+}
+
+// After pipeline shutdown: pipeline layouts must not outlive the set layouts they use
+void _skr_shared_set_shutdown(void) {
+	vkDestroyDescriptorPool     (_skr_vk.device, _skr_vk.shared_dummy_pool,      NULL);
+	vkDestroyPipelineLayout     (_skr_vk.device, _skr_vk.shared_pipeline_layout, NULL);
+	vkDestroyDescriptorSetLayout(_skr_vk.device, _skr_vk.shared_set_layout,      NULL);
+	vkDestroyDescriptorSetLayout(_skr_vk.device, _skr_vk.empty_set_layout,       NULL);
+}
+
+// A set 0 for one list, from the recording slot's pools. Missing data points at
+// the dummy buffer, so a shader that declares it never reads an unwritten descriptor.
+VkDescriptorSet _skr_cmd_shared_set(skr_bump_result_t system, uint32_t system_size, skr_bump_result_t instance, uint32_t instance_range) {
+	_skr_vk_thread_t*     thread = _skr_cmd_get_thread();
+	_skr_cmd_ring_slot_t* slot   = &thread->cmd_ring[thread->cur];
+
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	while (set == VK_NULL_HANDLE) {
+		if (slot->shared_pool_cur == slot->shared_pool_count) {
+			if (slot->shared_pool_count == _SKR_SHARED_POOL_MAX) {
+				skr_log(skr_log_critical, "Out of shared descriptor sets this frame, drawing with empty system and instance data");
+				return _skr_vk.shared_dummy_set;
+			}
+			slot->shared_pools[slot->shared_pool_count++] = _skr_shared_pool_create(_SKR_SHARED_POOL_SETS);
+		}
+		VkResult vr = vkAllocateDescriptorSets(_skr_vk.device, &(VkDescriptorSetAllocateInfo){
+			.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			.descriptorPool     = slot->shared_pools[slot->shared_pool_cur],
+			.descriptorSetCount = 1,
+			.pSetLayouts        = &_skr_vk.shared_set_layout,
+		}, &set);
+		if (vr != VK_SUCCESS) { set = VK_NULL_HANDLE; slot->shared_pool_cur++; }
+	}
+
+	bool has_system   = system  .buffer && system_size    > 0;
+	bool has_instance = instance.buffer && instance_range > 0;
+	_skr_shared_set_write(set,
+		has_system   ? system  .buffer : _skr_vk.shared_dummy.buffer, has_system   ? system  .offset : 0, has_system   ? system_size    : _SKR_SHARED_DUMMY_SIZE,
+		has_instance ? instance.buffer : _skr_vk.shared_dummy.buffer, has_instance ? instance.offset : 0, has_instance ? instance_range : _SKR_SHARED_DUMMY_SIZE);
+	return set;
+}
+
+void _skr_cmd_bind_shared_set(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkDescriptorSet set) {
+	vkCmdBindDescriptorSets(cmd, bind_point, _skr_vk.shared_pipeline_layout, SKSC_SET_SHARED, 1, &set, 0, NULL);
+}
 
 void _skr_cmd_note_writes(uint32_t writes) {
 	_skr_cmd_get_thread()->pending_writes |= writes;

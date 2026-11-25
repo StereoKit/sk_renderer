@@ -1679,6 +1679,7 @@ bool skr_init(skr_settings_t settings) {
 		.sample  = skr_tex_sample_linear,
 		.address = skr_tex_address_clamp
 	};
+	_skr_shared_set_init();
 	for (int32_t i = 0; i < _skr_default_count; i++)
 		skr_tex_create(skr_tex_fmt_rgba32, skr_tex_flags_readable, sampler, (skr_vec3i_t){1, 1, 1}, 1, 1, &(skr_tex_data_t){.data = &_skr_default_colors[i], .mip_count = 1, .layer_count = 1}, &_skr_vk.default_tex[i]);
 	_skr_default_tex_begin = (uintptr_t)&_skr_vk.default_tex[0];
@@ -1810,6 +1811,7 @@ void skr_shutdown(void) {
 
 	for (int32_t i = 0; i < _skr_default_count; i++)
 		skr_tex_destroy(&_skr_vk.default_tex[i]);
+	skr_buffer_destroy(&_skr_vk.shared_dummy);
 
 	skr_shader_destroy(&_skr_vk.builtin_mipgen_2d);
 	skr_shader_destroy(&_skr_vk.builtin_mipgen_cube);
@@ -1820,6 +1822,7 @@ void skr_shutdown(void) {
 
 	_skr_cmd_shutdown      ();  // Executes per-command destroy lists (may free bind pool slots)
 	_skr_pipeline_shutdown ();
+	_skr_shared_set_shutdown();
 
 	if (_skr_vk.pipeline_cache  != VK_NULL_HANDLE) vkDestroyPipelineCache(_skr_vk.device, _skr_vk.pipeline_cache,  NULL);
 	if (_skr_vk.timestamp_pool  != VK_NULL_HANDLE) vkDestroyQueryPool    (_skr_vk.device, _skr_vk.timestamp_pool,  NULL);

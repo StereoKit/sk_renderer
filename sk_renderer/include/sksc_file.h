@@ -103,7 +103,7 @@ typedef enum {
 // exactly to load — .sks files carry no back-compat by policy; recompile
 // shaders when this bumps. SMOL-V stage blobs carry no version of their own, so
 // a change to that encoding bumps this too (smolv.h).
-#define SKSC_FILE_VERSION 13
+#define SKSC_FILE_VERSION 14
 
 // WGSL stages replace the SPIR-V ViewIndex builtin with a system-owned spec
 // constant named sk_view_index (default 0) using this reserved constant id —
@@ -260,6 +260,21 @@ typedef struct {
 	// of type skr_register_
 	uint8_t  register_type;
 } skr_bind_t;
+
+// Shader registers sk_renderer fills itself on every draw
+#define SKR_BIND_MATERIAL  0 // b0: the material's parameters ($Globals)
+#define SKR_BIND_SYSTEM    1 // b1: a pass's system data, see skr_pass_draw_t
+#define SKR_BIND_INSTANCE 12 // t12: a StructuredBuffer of per-instance data
+
+// Shaders with a vertex or pixel stage split their resources across two
+// descriptor sets: the system and instance buffers go in a set every pipeline
+// shares, everything else in the material's set. Compute-only shaders keep one.
+#define SKSC_SET_SHARED   0
+#define SKSC_SET_MATERIAL 1
+static inline bool sksc_bind_is_shared(uint16_t slot, uint8_t register_type) {
+	return (slot == SKSC_SLOT_CONSTANT + SKR_BIND_SYSTEM   && register_type == skr_register_constant)
+	    || (slot == SKSC_SLOT_TEXTURE  + SKR_BIND_INSTANCE && register_type == skr_register_read_buffer);
+}
 
 typedef struct {
 	char     name [32];

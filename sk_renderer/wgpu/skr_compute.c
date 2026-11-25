@@ -39,10 +39,12 @@ skr_err_ skr_compute_create(const skr_shader_t* shader, skr_compute_info_t info,
 	const sksc_shader_meta_t* meta = &shader->meta;
 	out_compute->shader = shader;
 
-	out_compute->bind_group_layout = _skr_bind_layout_create(meta, skr_stage_compute);
+	bool split = _skr_shader_split(shader);
+	out_compute->bind_group_layout = _skr_bind_layout_create(meta, skr_stage_compute, split);
+	WGPUBindGroupLayout groups[2] = { _skr_shared_layout(), out_compute->bind_group_layout };
 	WGPUPipelineLayoutDescriptor layout_desc = {
-		.bindGroupLayoutCount = 1,
-		.bindGroupLayouts     = &out_compute->bind_group_layout,
+		.bindGroupLayoutCount = split ? 2 : 1,
+		.bindGroupLayouts     = split ? groups : &out_compute->bind_group_layout,
 	};
 	out_compute->layout = wgpuDeviceCreatePipelineLayout(_skr_wgpu.device, &layout_desc);
 
@@ -105,7 +107,8 @@ static void _skr_compute_record(const skr_compute_t* compute, const skr_material
 	}
 	uint32_t      dyn_offsets[3];
 	uint32_t      dyn_count  = _skr_dynamic_offsets(&compute->shader->meta, (uint8_t)skr_stage_compute, &db, dyn_offsets);
-	WGPUBindGroup bind_group = _skr_build_bind_group_meta(&compute->shader->meta, (uint8_t)skr_stage_compute, compute->bind_group_layout, binds, bind_count);
+	bool          split      = _skr_shader_split(compute->shader);
+	WGPUBindGroup bind_group = _skr_build_bind_group_meta(&compute->shader->meta, (uint8_t)skr_stage_compute, split, compute->bind_group_layout, binds, bind_count);
 	if (bind_group == NULL) {
 		skr_log(skr_log_critical, "Compute dispatch missing bindings in shader '%s'", compute->shader->meta.name);
 		return;
@@ -116,7 +119,8 @@ static void _skr_compute_record(const skr_compute_t* compute, const skr_material
 	pass_desc.timestampWrites = _skr_timer_pass_writes(&ts);
 	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(_skr_cmd_get(), &pass_desc);
 	wgpuComputePassEncoderSetPipeline (pass, compute->pipeline);
-	wgpuComputePassEncoderSetBindGroup(pass, 0, bind_group, dyn_count, dyn_offsets);
+	if (split) wgpuComputePassEncoderSetBindGroup(pass, 0, _skr_shared_group(), 2, (uint32_t[2]){0, 0});
+	wgpuComputePassEncoderSetBindGroup(pass, split ? 1 : 0, bind_group, dyn_count, dyn_offsets);
 	if (opt_indirect) wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass, opt_indirect->buffer, 0);
 	else              wgpuComputePassEncoderDispatchWorkgroups        (pass, x, y, z);
 	wgpuComputePassEncoderEnd(pass);

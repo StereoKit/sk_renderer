@@ -531,7 +531,7 @@ const char* _skr_material_bind_name(const sksc_shader_meta_t* meta, int32_t bind
 	return "unknown";
 }
 
-int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind_ct, skr_stage_ stage_mask, const int32_t* ignore_slots, int32_t ignore_ct, _skr_desc_writes_t* ref_writes) {
+int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind_ct, skr_stage_ stage_mask, bool split, const int32_t* ignore_slots, int32_t ignore_ct, _skr_desc_writes_t* ref_writes) {
 	_skr_globals_snap_t globals = _skr_globals_snap();
 	for (uint32_t i = 0; i < bind_ct; i++) {
 		int32_t       slot          = binds[i].bind.slot;
@@ -541,6 +541,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 		// bind must not write a vs/ps/cs shader's compute-only storage image
 		// (often holding a storage-less default texture), and vice versa.
 		if ((binds[i].bind.stage_bits & stage_mask) == 0) continue;
+		if (split && sksc_bind_is_shared((uint16_t)slot, (uint8_t)register_type)) continue;
 
 		bool skip = false;
 		for (int32_t s = 0; s < ignore_ct; s++) {
