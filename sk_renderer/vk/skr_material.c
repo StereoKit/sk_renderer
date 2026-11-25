@@ -574,20 +574,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			const skr_tex_t* tex = _skr_bind_tex(globals, &binds[i]);
 			if (!tex) return (int32_t)i;
 
-			// imageLayout must match the layout the GPU sees when the descriptor
-			// is accessed (VUID-VkDescriptorImageInfo-imageLayout-00344). We
-			// can't snapshot tex->current_layout: it's a CPU-side trajectory
-			// mutated by every transition, so a concurrent upload or an
-			// intermediate state (e.g. TRANSFER_DST mid-upload, or an external
-			// producer in TRANSFER_SRC after a copy) would get baked into the
-			// descriptor and mismatch the actual layout at draw time — and
-			// non-sampling layouts like TRANSFER_SRC are illegal for SAMPLED
-			// descriptors anyway. Instead, _skr_tex_sample_layout derives the
-			// destination sampling layout from texture properties, and the
-			// transition helpers use the same function — so the GPU state and
-			// the descriptor agree by construction. The producer of an external
-			// texture is responsible for transitioning it to this layout before
-			// any draw that samples it.
+			// Images sit in rest_layout between operations, so that's the layout at draw time
 			// Image-processing bindings (BoxFilterQCOM etc.) are only legal with
 			// the dedicated IMAGE_PROCESSING sampler, never the texture's own.
 			// The fallback to tex->sampler only happens when the device lacks the
@@ -605,7 +592,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 				view     = view_tex->array_view;
 				uid      = view_tex->bind_uid | (1ull << 63);
 			}
-			_skr_write_image(ref_writes, (uint32_t)slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampler, view, uid, _skr_tex_sample_layout(view_tex));
+			_skr_write_image(ref_writes, (uint32_t)slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampler, view, uid, view_tex->rest_layout);
 		} break;
 		case skr_register_readwrite: { // RWStructuredBuffer (u in HLSL)
 			const skr_buffer_t* buffer = _skr_bind_buffer(globals, &binds[i]);

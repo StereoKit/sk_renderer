@@ -334,6 +334,20 @@ void _skr_tex_transition_for_shader_read(VkCommandBuffer cmd, skr_tex_t* ref_tex
 // Specialized: Transition for storage image (compute RWTexture). Routes through
 // _skr_tex_sample_layout (returns GENERAL for compute-flagged textures) for
 // consistency with the sampling path — same value, single source of truth.
+// Ends an operation by putting the image back where every other operation expects it
+void _skr_tex_to_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
+	VkPipelineStageFlags stage  = _SKR_SHADER_STAGES;
+	VkAccessFlags        access = VK_ACCESS_SHADER_READ_BIT;
+	switch (ref_tex->rest_layout) {
+	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:         stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;                                        access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;                 break;
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT; access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; break;
+	case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:                  stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;                                                 access = 0;                                                                                          break;
+	case VK_IMAGE_LAYOUT_GENERAL:                                                                                                                         access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;                                     break;
+	default: break;
+	}
+	_skr_tex_transition(cmd, ref_tex, ref_tex->rest_layout, stage, access);
+}
+
 void _skr_tex_transition_for_storage(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
 	_skr_tex_transition(cmd, ref_tex, _skr_tex_sample_layout(ref_tex),
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1103,16 +1117,12 @@ skr_err_ skr_tex_create(skr_tex_fmt_ format, skr_tex_flags_ flags, skr_tex_sampl
 			*out_tex = (skr_tex_t){0};
 			return upload_err;
 		}
-	} else if (zero || (!is_transient_candidate && !(out_tex->flags & skr_tex_flags_writeable))) {
-		// No data provided, transition to appropriate layout for read-only textures
-		// Skip for transient attachments - they don't need initial layout transition
-		// Skip for writeable textures - let the first render pass handle the transition
-
+	} else if (!out_tex->is_transient_discard) {
+		// Everything but transient attachments starts at rest, so no operation
+		// ever has to ask whether an image was used before
 		_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 		if (zero) _skr_tex_zero(ctx.cmd, out_tex);
-		// Use automatic transition system - handles storage vs regular textures
-		if (out_tex->flags & skr_tex_flags_compute) { _skr_tex_transition_for_storage    (ctx.cmd, out_tex); }
-		else                                        { _skr_tex_transition_for_shader_read(ctx.cmd, out_tex); }
+		_skr_tex_to_rest(ctx.cmd, out_tex);
 		_skr_cmd_release(ctx.cmd);
 	}
 
@@ -2963,6 +2973,10 @@ skr_err_ skr_tex_create_external_gl(skr_tex_external_gl_info_t info, skr_tex_t* 
 	out_tex->sampler          = _skr_sampler_cache_acquire(info.sampler);
 	out_tex->bind_uid         = _skr_uid_new();
 
+	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
+	_skr_tex_to_rest(ctx.cmd, out_tex);
+	_skr_cmd_release(ctx.cmd);
+
 	return skr_err_success;
 }
 
@@ -3183,6 +3197,10 @@ skr_err_ skr_tex_create_external_dma(skr_tex_external_dma_info_t info, skr_tex_t
 	out_tex->sampler_settings = info.sampler;
 	out_tex->sampler          = ycbcr_sampler != VK_NULL_HANDLE ? ycbcr_sampler : _skr_sampler_cache_acquire(info.sampler);
 	out_tex->bind_uid         = _skr_uid_new();
+
+	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
+	_skr_tex_to_rest(ctx.cmd, out_tex);
+	_skr_cmd_release(ctx.cmd);
 
 	return skr_err_success;
 }
@@ -3445,6 +3463,10 @@ skr_err_ skr_tex_create_external_ahb(skr_tex_external_ahb_info_t info, skr_tex_t
 		out_tex->sampler          = _skr_sampler_cache_acquire(info.sampler);
 	}
 	out_tex->bind_uid = _skr_uid_new();
+
+	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
+	_skr_tex_to_rest(ctx.cmd, out_tex);
+	_skr_cmd_release(ctx.cmd);
 
 	return skr_err_success;
 #endif // __ANDROID__
