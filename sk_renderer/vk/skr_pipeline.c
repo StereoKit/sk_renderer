@@ -706,7 +706,18 @@ static VkRenderPass _skr_renderpass_create_compat(const VkRenderPassCreateInfo2*
 
 	VkRenderPass render_pass;
 	VkResult vr = vkCreateRenderPass(_skr_vk.device, &render_pass_info, NULL, &render_pass);
-	SKR_VK_CHECK_RET(vr, "vkCreateRenderPass (postfx compat)", VK_NULL_HANDLE);
+	SKR_VK_CHECK_RET(vr, "vkCreateRenderPass (compat)", VK_NULL_HANDLE);
+	return render_pass;
+}
+
+// Every render pass is described with renderpass2 structs; this is the one place that creates them
+static VkRenderPass _skr_renderpass_create(const VkRenderPassCreateInfo2* info, uint32_t view_mask) {
+	if (!_skr_vk.has_create_renderpass2) return _skr_renderpass_create_compat(info, view_mask);
+
+	PFN_vkCreateRenderPass2 create2 = vkCreateRenderPass2 ? vkCreateRenderPass2 : vkCreateRenderPass2KHR;
+	VkRenderPass            render_pass;
+	VkResult                vr = create2(_skr_vk.device, info, NULL, &render_pass);
+	SKR_VK_CHECK_RET(vr, "vkCreateRenderPass2", VK_NULL_HANDLE);
 	return render_pass;
 }
 
@@ -1291,23 +1302,16 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 		render_pass_info.pNext    = &merge_feedback_info;
 	}
 
-	VkRenderPass render_pass;
-	if (_skr_vk.has_create_renderpass2) {
-		PFN_vkCreateRenderPass2 create2 = vkCreateRenderPass2 ? vkCreateRenderPass2 : vkCreateRenderPass2KHR;
-		VkResult vr = create2(_skr_vk.device, &render_pass_info, NULL, &render_pass);
-		SKR_VK_CHECK_RET(vr, "vkCreateRenderPass2 (postfx)", VK_NULL_HANDLE);
+	VkRenderPass render_pass = _skr_renderpass_create(&render_pass_info, key->view_mask);
+	if (render_pass == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 
-		// Render passes are cached, so this logs once per unique pass config
-		if (merge_report) {
-			skr_log(skr_log_info, "Postfx render pass: %u subpasses ran as %u after merging", subpass_count, merge_feedback.postMergeSubpassCount);
-			for (uint32_t s = 0; s < subpass_count; s++) {
-				if (subpass_feedback[s].subpassMergeStatus != VK_SUBPASS_MERGE_STATUS_MERGED_EXT)
-					skr_log(skr_log_info, "  subpass %u unmerged (status %u): %s", s, (uint32_t)subpass_feedback[s].subpassMergeStatus, subpass_feedback[s].description);
-			}
+	// Render passes are cached, so this logs once per unique pass config
+	if (merge_report) {
+		skr_log(skr_log_info, "Postfx render pass: %u subpasses ran as %u after merging", subpass_count, merge_feedback.postMergeSubpassCount);
+		for (uint32_t s = 0; s < subpass_count; s++) {
+			if (subpass_feedback[s].subpassMergeStatus != VK_SUBPASS_MERGE_STATUS_MERGED_EXT)
+				skr_log(skr_log_info, "  subpass %u unmerged (status %u): %s", s, (uint32_t)subpass_feedback[s].subpassMergeStatus, subpass_feedback[s].description);
 		}
-	} else {
-		render_pass = _skr_renderpass_create_compat(&render_pass_info, key->view_mask);
-		if (render_pass == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 	}
 
 	char name[512]; // shader name is up to 256, plus the config suffixes
@@ -1328,20 +1332,21 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	if (key->postfx_count > 0 || (key->flags & skr_rp_flag_resolve_subpass))
 		return _skr_pipeline_create_multisubpass_renderpass(key);
 
-	VkAttachmentDescription attachments[3];
+	VkAttachmentDescription2 attachments[3];
 	uint32_t attachment_count = 0;
 
 	bool use_msaa  = key->samples > VK_SAMPLE_COUNT_1_BIT && key->resolve_format != VK_FORMAT_UNDEFINED;
 	bool has_color = key->color_format != VK_FORMAT_UNDEFINED;
 
 	// Color attachment (MSAA if samples > 1) - only if we have a color format
-	VkAttachmentReference color_ref = {0};
+	VkAttachmentReference2 color_ref = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
 	if (has_color) {
 		// When loading previous contents, initialLayout must match the current layout
 		VkImageLayout color_initial = (key->color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
 			? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
 			: VK_IMAGE_LAYOUT_UNDEFINED;
-		attachments[attachment_count] = (VkAttachmentDescription){
+		attachments[attachment_count] = (VkAttachmentDescription2){
+			.sType          = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
 			.format         = key->color_format,
 			.samples        = key->samples,
 			.loadOp         = key->color_load_op,
@@ -1358,9 +1363,10 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	}
 
 	// Resolve attachment (for MSAA)
-	VkAttachmentReference resolve_ref = {0};
+	VkAttachmentReference2 resolve_ref = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
 	if (use_msaa) {
-		attachments[attachment_count] = (VkAttachmentDescription){
+		attachments[attachment_count] = (VkAttachmentDescription2){
+			.sType          = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
 			.format         = key->resolve_format,  // Use the actual resolve target format
 			.samples        = VK_SAMPLE_COUNT_1_BIT,
 			.loadOp         = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -1376,13 +1382,14 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	}
 
 	// Depth attachment (if present)
-	VkAttachmentReference depth_ref = {0};
+	VkAttachmentReference2 depth_ref = { .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
 	VkImageLayout depth_final = key->final_depth_layout ? key->final_depth_layout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	if (key->depth_format != VK_FORMAT_UNDEFINED) {
 		// Check if this is a depth+stencil format
 		bool has_stencil = _skr_format_has_stencil(key->depth_format);
 
-		attachments[attachment_count] = (VkAttachmentDescription){
+		attachments[attachment_count] = (VkAttachmentDescription2){
+			.sType          = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
 			.format         = key->depth_format,
 			.samples        = key->samples,
 			.loadOp         = _skr_depth_load_op(key, false),
@@ -1401,8 +1408,10 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	}
 
 	// Subpass
-	VkSubpassDescription subpass = {
+	VkSubpassDescription2 subpass = {
+		.sType                   = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
 		.pipelineBindPoint       = VK_PIPELINE_BIND_POINT_GRAPHICS,
+		.viewMask                = key->view_mask,
 		.colorAttachmentCount    = has_color ? 1 : 0,
 		.pColorAttachments       = has_color ? &color_ref : NULL,
 		.pResolveAttachments     = use_msaa ? &resolve_ref : NULL,
@@ -1417,10 +1426,11 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	// against both the acquire semaphore and the prior frame's storeOp.
 	// Each dependency sources from the stage matching its own attachment type, so
 	// depth work doesn't get serialized behind unrelated color work, or vice versa.
-	VkSubpassDependency dependencies[4];
+	VkSubpassDependency2 dependencies[4];
 	uint32_t dep_count = 0;
 
-	dependencies[dep_count++] = (VkSubpassDependency){
+	dependencies[dep_count++] = (VkSubpassDependency2){
+		.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 		.srcSubpass    = VK_SUBPASS_EXTERNAL,
 		.dstSubpass    = 0,
 		.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1430,7 +1440,8 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 		.dstAccessMask = _skr_color_load_access(key->color_load_op),
 	};
-	dependencies[dep_count++] = (VkSubpassDependency){
+	dependencies[dep_count++] = (VkSubpassDependency2){
+		.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 		.srcSubpass    = VK_SUBPASS_EXTERNAL,
 		.dstSubpass    = 0,
 		.srcStageMask  = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -1446,7 +1457,8 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	VkImageLayout resolve_final = key->final_resolve_layout  ? key->final_resolve_layout  : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	if ((has_color && color_final != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
 	    (use_msaa  && resolve_final != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)) {
-		dependencies[dep_count++] = (VkSubpassDependency){
+		dependencies[dep_count++] = (VkSubpassDependency2){
+			.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 			.srcSubpass    = 0,
 			.dstSubpass    = VK_SUBPASS_EXTERNAL,
 			.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1456,7 +1468,8 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		};
 	}
 	if (key->depth_format != VK_FORMAT_UNDEFINED && depth_final != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-		dependencies[dep_count++] = (VkSubpassDependency){
+		dependencies[dep_count++] = (VkSubpassDependency2){
+			.sType         = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
 			.srcSubpass    = 0,
 			.dstSubpass    = VK_SUBPASS_EXTERNAL,
 			.srcStageMask  = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -1466,29 +1479,20 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 		};
 	}
 
-	// Chain multiview info when view_mask is set
-	VkRenderPassMultiviewCreateInfo multiview_info = {
-		.sType                = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO,
-		.subpassCount         = 1,
-		.pViewMasks           = &key->view_mask,
-		.correlationMaskCount = key->correlation_mask ? 1 : 0,
-		.pCorrelationMasks    = key->correlation_mask ? &key->correlation_mask : NULL,
+	VkRenderPassCreateInfo2 render_pass_info = {
+		.sType                   = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+		.attachmentCount         = attachment_count,
+		.pAttachments            = attachments,
+		.subpassCount            = 1,
+		.pSubpasses              = &subpass,
+		.dependencyCount         = dep_count,
+		.pDependencies           = dependencies,
+		.correlatedViewMaskCount = key->correlation_mask ? 1 : 0,
+		.pCorrelatedViewMasks    = key->correlation_mask ? &key->correlation_mask : NULL,
 	};
 
-	VkRenderPassCreateInfo render_pass_info = {
-		.sType           = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-		.pNext           = key->view_mask != 0 ? &multiview_info : NULL,
-		.attachmentCount = attachment_count,
-		.pAttachments    = attachments,
-		.subpassCount    = 1,
-		.pSubpasses      = &subpass,
-		.dependencyCount = dep_count,
-		.pDependencies   = dependencies,
-	};
-
-	VkRenderPass render_pass;
-	VkResult vr = vkCreateRenderPass(_skr_vk.device, &render_pass_info, NULL, &render_pass);
-	SKR_VK_CHECK_RET(vr, "vkCreateRenderPass", VK_NULL_HANDLE);
+	VkRenderPass render_pass = _skr_renderpass_create(&render_pass_info, key->view_mask);
+	if (render_pass == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 
 	// Generate debug name based on render pass configuration
 	char name[512]; // shader name is up to 256, plus the config suffixes
