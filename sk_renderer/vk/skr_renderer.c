@@ -108,36 +108,6 @@ static VkFramebuffer _skr_pass_framebuffer(VkRenderPass render_pass, skr_tex_t* 
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Global texture transitions
-///////////////////////////////////////////////////////////////////////////////
-
-static void _skr_global_tex_transition(_skr_barrier_batch_t* ref_batch, VkCommandBuffer cmd, const skr_tex_t* opt_tex) {
-	if (!opt_tex) return;
-	bool storage = (opt_tex->flags & skr_tex_flags_compute) != 0;
-	if (!_skr_tex_needs_transition(opt_tex, storage ? 1 : 0)) return;
-
-	_skr_barrier_batch_add(ref_batch, cmd, (skr_tex_t*)opt_tex, _skr_tex_sample_layout(opt_tex),
-		storage ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT                    : _SKR_SHADER_STAGES,
-		storage ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT  : VK_ACCESS_SHADER_READ_BIT);
-}
-
-// Walks the live globals, so there's no queue for another thread's destroy to race
-static void _skr_flush_texture_transitions(VkCommandBuffer cmd) {
-	_skr_barrier_batch_t batch;
-	_skr_barrier_batch_init(&batch);
-
-	_skr_globals_snap_t snap = _skr_globals_snap();
-	for (uint32_t i = 0; i < snap.count; i++)
-		_skr_global_tex_transition(&batch, cmd, (const skr_tex_t*)_skr_load_acquire(&_skr_global_tex[i]));
-	if (snap.numeric) {
-		for (uint32_t i = 0; i < _SKR_GLOBAL_NUMERIC_MAX; i++)
-			_skr_global_tex_transition(&batch, cmd, (const skr_tex_t*)_skr_load_acquire(&_skr_global_num_tex[i]));
-	}
-
-	_skr_barrier_batch_flush(&batch, cmd);
-}
-
-///////////////////////////////////////////////////////////////////////////////
 // Rendering
 ///////////////////////////////////////////////////////////////////////////////
 
@@ -197,11 +167,10 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 	for (uint32_t i = 0; i < count; i++) {
 		skr_surface_t* surface = opt_surfaces[i];
 
-		// Transition swapchain image to PRESENT_SRC_KHR
+		// Passes leave swapchain images in PRESENT_SRC; this only covers one nothing drew to
 		cmd = _skr_cmd_acquire().cmd;
-		skr_tex_t* swapchain_image = &surface->images[surface->current_image];
-		_skr_tex_transition(cmd, swapchain_image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
-		_skr_cmd_release   (cmd);
+		_skr_tex_init   (cmd, &surface->images[surface->current_image]);
+		_skr_cmd_release(cmd);
 
 		wait_semaphores  [i] = surface->semaphore_acquire[surface->frame_idx];
 		signal_semaphores[i] = surface->semaphore_submit [surface->current_image];
@@ -321,7 +290,6 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 
 	// Flush pending transitions and compute→graphics barrier BEFORE render pass
-	_skr_flush_texture_transitions(cmd);
 	_skr_flush_pending_compute_barrier(cmd);
 
 	// Register render pass format with pipeline system
@@ -349,26 +317,9 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 
 	if (framebuffer == VK_NULL_HANDLE) { _skr_pipeline_unlock(); return; }
 
-	// Batch pre-pass transitions into a single barrier
-	{
-		_skr_barrier_batch_t batch;
-		_skr_barrier_batch_init(&batch);
-
-		// A loaded attachment's initialLayout is its rest layout. These are
-		// no-ops while every operation leaves images at rest.
-		if (depth && (rp_key.flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load))) {
-			_skr_barrier_batch_add(&batch, cmd, depth, depth->rest_layout,
-				VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
-		}
-		if (color && rp_key.color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-			_skr_barrier_batch_add(&batch, cmd, color, color->rest_layout,
-				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-				VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-		}
-
-		_skr_barrier_batch_flush(&batch, cmd);
-	}
+	// A loaded attachment's initialLayout is its rest layout
+	if (color && rp_key.color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)                     _skr_tex_init(cmd, color);
+	if (depth && (rp_key.flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load))) _skr_tex_init(cmd, depth);
 
 	// Setup clear values
 	// Need to match attachment count: [color], [resolve], [depth]
@@ -408,16 +359,10 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 		.renderArea      = _skr_render_area(area_scissor, render_width, render_height),
 	}, VK_SUBPASS_CONTENTS_INLINE);
 
-	// Notify automatic system about render pass implicit layout transitions
-	if (color) {
-		_skr_tex_transition_notify_layout(color, _skr_tex_attachment_layout(color));
-	}
-	if (opt_resolve && rp_key.samples > VK_SAMPLE_COUNT_1_BIT) {
-		_skr_tex_transition_notify_layout(opt_resolve, _skr_tex_attachment_layout(opt_resolve));
-	}
-	if (depth) {
-		_skr_tex_transition_notify_layout(depth, _skr_tex_attachment_layout(depth));
-	}
+	// The pass leaves every attachment at rest
+	if (color)       color      ->needs_init = false;
+	if (opt_resolve) opt_resolve->needs_init = false;
+	if (depth)       depth      ->needs_init = false;
 
 	// Store current textures for end_pass layout transitions
 	_skr_vk.current_color_texture   = color;
@@ -434,11 +379,6 @@ void skr_renderer_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_
 void skr_renderer_end_pass(void) {
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 	vkCmdEndRenderPass(cmd);
-
-	// Every attachment's finalLayout is its rest layout
-	skr_tex_t* attached[3] = { _skr_vk.current_color_texture, _skr_vk.current_depth_texture, _skr_vk.current_resolve_texture };
-	for (int32_t i = 0; i < 3; i++)
-		if (attached[i] && !attached[i]->is_transient_discard) _skr_tex_transition_notify_layout(attached[i], attached[i]->rest_layout);
 
 	_skr_vk.current_color_texture   = NULL;
 	_skr_vk.current_depth_texture   = NULL;
@@ -552,33 +492,8 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 
 	skr_material_bind_t* mat_binds = _skr_bind_pool_get(material->bind_start);
 
-	// Batch source + target transitions into a single barrier. Transition
-	// before building descriptor writes — matches the convention in the
-	// compute path and ensures textures are in their sampling layout by the
-	// time the draw runs.
-	{
-		_skr_barrier_batch_t batch;
-		_skr_barrier_batch_init(&batch);
-
-		// Transition source textures to shader-read layout
-		for (uint32_t i = 0; i < meta->resource_count; i++) {
-			skr_material_bind_t* res = &mat_binds[meta->buffer_count + i];
-			if (res->texture) {
-				_skr_barrier_batch_add(&batch, ctx.cmd, res->texture, _skr_tex_sample_layout(res->texture),
-					_SKR_SHADER_STAGES, VK_ACCESS_SHADER_READ_BIT);
-			}
-		}
-
-		// A full blit's render pass loads nothing, so its initialLayout is
-		// UNDEFINED and the external dependency does this transition itself.
-		// A partial blit loads, so the target must be at rest.
-		if (!is_full_blit)
-			_skr_barrier_batch_add(&batch, ctx.cmd, to, to->rest_layout,
-				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-				VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-
-		_skr_barrier_batch_flush(&batch, ctx.cmd);
-	}
+	// Sources are at rest, which is their sampling layout. A partial blit loads the target.
+	if (!is_full_blit) _skr_tex_init(ctx.cmd, to);
 
 	int32_t fail_idx = _skr_material_add_writes(mat_binds, material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
 	if (fail_idx >= 0) {
@@ -696,7 +611,7 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 		vkCmdEndRenderPass(ctx.cmd);
 	}
 
-	_skr_tex_transition_notify_layout(to, to->rest_layout);
+	to->needs_init = false;
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -1091,7 +1006,6 @@ void skr_pass_submit(skr_pass_t* pass) {
 
 	_skr_pipeline_lock();
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_flush_texture_transitions(ctx.cmd);
 	_skr_flush_pending_compute_barrier(ctx.cmd);
 
 	// Depth becomes a postfx input attachment when any postfx shader declares
@@ -1319,24 +1233,9 @@ void skr_pass_submit(skr_pass_t* pass) {
 		VkFramebuffer framebuffer = _skr_framebuffer_get(render_pass, fb_texs, fb_count, render_width, render_height);
 		if (framebuffer == VK_NULL_HANDLE) goto cleanup;
 
-		// Batch pre-pass transitions (same logic as begin_pass)
-		{
-			_skr_barrier_batch_t batch;
-			_skr_barrier_batch_init(&batch);
-
-			if (depth && (rp_key.flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load))) {
-				_skr_barrier_batch_add(&batch, ctx.cmd, depth, depth->rest_layout,
-					VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-					VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
-			}
-			if (color && color != scene_transient && rp_key.color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-				_skr_barrier_batch_add(&batch, ctx.cmd, color, color->rest_layout,
-					VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-					VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-			}
-
-			_skr_barrier_batch_flush(&batch, ctx.cmd);
-		}
+		// A loaded attachment's initialLayout is its rest layout
+		if (color && color != scene_transient && rp_key.color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD) _skr_tex_init(ctx.cmd, color);
+		if (depth && (rp_key.flags & (skr_rp_flag_depth_load | skr_rp_flag_stencil_load)))         _skr_tex_init(ctx.cmd, depth);
 
 		// Clear values: match attachment order
 		VkClearValue clear_values[SKR_POSTFX_MAX_ATTACHMENTS];
@@ -1369,10 +1268,11 @@ void skr_pass_submit(skr_pass_t* pass) {
 			.renderArea      = _skr_render_area(pass->scissor, render_width, render_height),
 		}, VK_SUBPASS_CONTENTS_INLINE);
 
-		// Notify layout tracking
-		if (color)    _skr_tex_transition_notify_layout(color,   _skr_tex_attachment_layout(color));
-		if (use_msaa) _skr_tex_transition_notify_layout(resolve, _skr_tex_attachment_layout(resolve));
-		if (depth)    _skr_tex_transition_notify_layout(depth,   _skr_tex_attachment_layout(depth));
+		// The pass leaves every caller-owned attachment at rest
+		if (color)        color       ->needs_init = false;
+		if (resolve)      resolve     ->needs_init = false;
+		if (depth)        depth       ->needs_init = false;
+		if (final_output) final_output->needs_init = false;
 
 		// Store current renderpass for skr_renderer_draw pipeline lookup
 		_skr_vk.current_renderpass_idx = rp_idx_geometry;
@@ -1500,11 +1400,6 @@ void skr_pass_submit(skr_pass_t* pass) {
 		}
 
 		vkCmdEndRenderPass(ctx.cmd);
-
-		// Every caller-owned attachment's finalLayout is its rest layout
-		skr_tex_t* attached[4] = { final_output, use_msaa ? resolve : NULL, depth, use_msaa ? NULL : color };
-		for (int32_t i = 0; i < 4; i++)
-			if (attached[i] && !attached[i]->is_transient_discard) _skr_tex_transition_notify_layout(attached[i], attached[i]->rest_layout);
 
 		// Intermediates return to the transient pool for reuse by later passes
 		for (uint32_t i = 0; i < intermediate_count; i++)

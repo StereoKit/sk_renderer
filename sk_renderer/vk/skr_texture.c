@@ -156,7 +156,7 @@ static VkPipelineStageFlags _layout_to_src_stage(VkImageLayout layout) {
 		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
 			return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 		case VK_IMAGE_LAYOUT_GENERAL:
-			return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+			return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 		case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
 			return VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 		default:
@@ -197,27 +197,9 @@ static VkPipelineStageFlags _tex_to_src_stage(const skr_tex_t* tex, VkImageLayou
 	return _layout_to_src_stage(layout);
 }
 
-#ifdef SKR_DEBUG
-// Helper: Layout to string for debug logging
-static const char* _layout_to_string(VkImageLayout layout) {
-	switch (layout) {
-		case VK_IMAGE_LAYOUT_UNDEFINED: return "UNDEFINED";
-		case VK_IMAGE_LAYOUT_GENERAL: return "GENERAL";
-		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: return "COLOR_ATTACHMENT";
-		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: return "DEPTH_STENCIL_ATTACHMENT";
-		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: return "DEPTH_STENCIL_READ_ONLY";
-		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: return "SHADER_READ_ONLY";
-		case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: return "TRANSFER_SRC";
-		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: return "TRANSFER_DST";
-		case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: return "PRESENT_SRC";
-		default: return "UNKNOWN";
-	}
-}
-
-#endif
 
 ///////////////////////////////////////////////////////////////////////////////
-// Automatic Layout Transition System
+// Resting layouts
 ///////////////////////////////////////////////////////////////////////////////
 
 // Canonical "ready to be sampled" layout for a texture. Single source of
@@ -248,94 +230,30 @@ VkImageLayout _skr_tex_attachment_layout(const skr_tex_t* tex) {
 		: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 
-// Check if texture needs transition for given type (without requiring command buffer)
-bool _skr_tex_needs_transition(const skr_tex_t* tex, uint8_t type) {
-	if (!tex || !tex->image) return false;
-
-	// Transient discard textures always need transitions (conceptually always UNDEFINED)
-	if (tex->is_transient_discard) return true;
-
-	// Determine target layout based on type
-	VkImageLayout target_layout = (type == 1)
-		? VK_IMAGE_LAYOUT_GENERAL
-		: _skr_tex_sample_layout(tex);
-
-	// Check if already in target layout
-	return tex->current_layout != target_layout;
-}
-
-// Notify the system that a render pass has performed an implicit layout transition
-// This updates tracked state without issuing a barrier
-void _skr_tex_transition_notify_layout(skr_tex_t* ref_tex, VkImageLayout new_layout) {
-	// Don't update transient discard textures - they conceptually stay in UNDEFINED
-	if (!ref_tex->is_transient_discard) {
-		ref_tex->current_layout = new_layout;
-	}
-	ref_tex->first_use = false;
-}
-
-// General-purpose automatic transition - tracks state and inserts barrier if needed
-void _skr_tex_transition(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	if (!ref_tex->image) return;
-
-	// For transient discard textures (non-readable depth/MSAA), always use UNDEFINED as old layout
-	VkImageLayout old_layout = ref_tex->is_transient_discard ? VK_IMAGE_LAYOUT_UNDEFINED : ref_tex->current_layout;
-
-	// Skip if already in target layout (unless it's a transient discard texture)
-	if (!ref_tex->is_transient_discard && ref_tex->current_layout == new_layout) {
-		return;
-	}
-
-#ifdef SKR_DEBUG
-	if (ref_tex->current_layout != VK_IMAGE_LAYOUT_UNDEFINED && ref_tex->current_layout != old_layout) {
-		skr_log(skr_log_warning, "Texture layout mismatch: tracked=%s, using=%s for transition to %s",
-			_layout_to_string(ref_tex->current_layout), _layout_to_string(old_layout), _layout_to_string(new_layout));
-	}
-#endif
-
-	// Determine source stage and access from old layout
-	VkPipelineStageFlags src_stage  = _tex_to_src_stage      (ref_tex, old_layout);
-	VkAccessFlags        src_access = _layout_to_access_flags(old_layout);
-
-	// Perform transition
-	_skr_transition_image_layout(cmd, ref_tex->image, ref_tex->aspect_mask,
-		0, ref_tex->mip_levels, ref_tex->layer_count,
+// Whole image, old → new. The source scope comes from old: whatever last used
+// the image in that layout.
+void _skr_tex_layout_barrier(VkCommandBuffer cmd, const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+	_skr_transition_image_layout(cmd, tex->image, tex->aspect_mask,
+		0, tex->mip_levels, tex->layer_count,
 		old_layout, new_layout,
-		src_stage,  dst_stage,
-		src_access, dst_access);
-
-	_skr_tex_transition_notify_layout(ref_tex, new_layout);
+		_tex_to_src_stage(tex, old_layout), dst_stage,
+		_layout_to_access_flags(old_layout), dst_access);
 }
 
-// Memory barrier without layout change. Ensures ALL prior writes to this
-// texture are visible for the given destination stage/access. Unlike
-// _skr_tex_transition, this always emits a barrier even when the tracked
-// layout already matches — needed for cross-submission synchronization
-// where the layout is correct but the data may not yet be visible.
-void _skr_tex_barrier(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	if (!ref_tex->image) return;
-
-	VkImageLayout layout = ref_tex->is_transient_discard
-		? VK_IMAGE_LAYOUT_UNDEFINED
-		: ref_tex->current_layout;
-
-	_skr_transition_image_layout(cmd, ref_tex->image, ref_tex->aspect_mask,
-		0, ref_tex->mip_levels, ref_tex->layer_count,
-		layout, layout,
-		src_stage,  dst_stage,
-		src_access, dst_access);
+// The layout an operation finds the image in: at rest, unless nothing has touched it yet
+static VkImageLayout _skr_tex_take_entry(skr_tex_t* ref_tex) {
+	VkImageLayout entry = ref_tex->needs_init ? VK_IMAGE_LAYOUT_UNDEFINED : ref_tex->rest_layout;
+	ref_tex->needs_init = false;
+	return entry;
 }
 
-// Specialized: Transition for shader read (most common case)
-void _skr_tex_transition_for_shader_read(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
-	_skr_tex_transition(cmd, ref_tex, _skr_tex_sample_layout(ref_tex), _SKR_SHADER_STAGES, VK_ACCESS_SHADER_READ_BIT);
+void _skr_tex_from_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+	_skr_tex_layout_barrier(cmd, ref_tex, _skr_tex_take_entry(ref_tex), new_layout, dst_stage, dst_access);
 }
 
-// Specialized: Transition for storage image (compute RWTexture). Routes through
-// _skr_tex_sample_layout (returns GENERAL for compute-flagged textures) for
-// consistency with the sampling path — same value, single source of truth.
 // Ends an operation by putting the image back where every other operation expects it
-void _skr_tex_to_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
+void _skr_tex_to_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout old_layout) {
+	if (old_layout == ref_tex->rest_layout) return;
 	VkPipelineStageFlags stage  = _SKR_SHADER_STAGES;
 	VkAccessFlags        access = VK_ACCESS_SHADER_READ_BIT;
 	switch (ref_tex->rest_layout) {
@@ -345,18 +263,18 @@ void _skr_tex_to_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
 	case VK_IMAGE_LAYOUT_GENERAL:                                                                                                                         access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;                                     break;
 	default: break;
 	}
-	_skr_tex_transition(cmd, ref_tex, ref_tex->rest_layout, stage, access);
+	_skr_tex_layout_barrier(cmd, ref_tex, old_layout, ref_tex->rest_layout, stage, access);
+	ref_tex->needs_init = false;
 }
 
-void _skr_tex_transition_for_storage(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
-	_skr_tex_transition(cmd, ref_tex, _skr_tex_sample_layout(ref_tex),
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+// For images nothing could transition at creation (swapchain, adopted)
+void _skr_tex_init(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
+	if (ref_tex->needs_init) _skr_tex_to_rest(cmd, ref_tex, VK_IMAGE_LAYOUT_UNDEFINED);
 }
 
 // Every mip and layer, left in TRANSFER_DST for the caller's next transition
 static void _skr_tex_zero(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
-	_skr_tex_transition(cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	_skr_tex_from_rest(cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 	VkImageSubresourceRange range = {
 		.aspectMask = ref_tex->aspect_mask,
 		.levelCount = VK_REMAINING_MIP_LEVELS,
@@ -364,127 +282,6 @@ static void _skr_tex_zero(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
 	};
 	if (ref_tex->aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) vkCmdClearColorImage       (cmd, ref_tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &(VkClearColorValue){0},        1, &range);
 	else                                                  vkCmdClearDepthStencilImage(cmd, ref_tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &(VkClearDepthStencilValue){0}, 1, &range);
-}
-
-// Queue family ownership transfer (for future async upload)
-void _skr_tex_transition_queue_family(VkCommandBuffer cmd, skr_tex_t* ref_tex,
-                                     uint32_t src_queue_family, uint32_t dst_queue_family,
-                                     VkImageLayout layout) {
-	if (!ref_tex || !ref_tex->image || src_queue_family == dst_queue_family) return;
-
-	VkImageLayout old_layout = ref_tex->is_transient_discard ? VK_IMAGE_LAYOUT_UNDEFINED : ref_tex->current_layout;
-	VkAccessFlags src_access = _layout_to_access_flags(old_layout);
-	VkAccessFlags dst_access = _layout_to_access_flags(layout);
-
-	VkImageMemoryBarrier barrier = {
-		.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-		.srcQueueFamilyIndex = src_queue_family,
-		.dstQueueFamilyIndex = dst_queue_family,
-		.oldLayout           = old_layout,
-		.newLayout           = layout,
-		.srcAccessMask       = src_access,
-		.dstAccessMask       = dst_access,
-		.image               = ref_tex->image,
-		.subresourceRange    = {
-			.aspectMask     = ref_tex->aspect_mask,
-			.baseMipLevel   = 0,
-			.levelCount     = ref_tex->mip_levels,
-			.baseArrayLayer = 0,
-			.layerCount     = ref_tex->layer_count,
-		},
-	};
-
-	VkPipelineStageFlags src_stage = _layout_to_src_stage(old_layout);
-	VkPipelineStageFlags dst_stage = _layout_to_src_stage(layout);
-
-	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &barrier);
-
-	// Update tracked state
-	_skr_tex_transition_notify_layout(ref_tex, layout);
-	ref_tex->current_queue_family = dst_queue_family;
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// Barrier Batch Collector
-///////////////////////////////////////////////////////////////////////////////
-
-void _skr_barrier_batch_init(_skr_barrier_batch_t* batch) {
-	batch->image_count     = 0;
-	batch->has_mem_barrier = false;
-	batch->src_stages      = 0;
-	batch->dst_stages      = 0;
-	batch->mem_barrier = (VkMemoryBarrier){
-		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-		.srcAccessMask = 0,
-		.dstAccessMask = 0,
-	};
-}
-
-void _skr_barrier_batch_add(_skr_barrier_batch_t* batch, VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	if (!ref_tex || !ref_tex->image) return;
-
-	VkImageLayout old_layout = ref_tex->is_transient_discard ? VK_IMAGE_LAYOUT_UNDEFINED : ref_tex->current_layout;
-
-	// Skip if already in target layout (unless transient discard or GENERAL storage)
-	if (!ref_tex->is_transient_discard && ref_tex->current_layout == new_layout && new_layout != VK_IMAGE_LAYOUT_GENERAL)
-		return;
-
-	VkPipelineStageFlags src_stage  = _tex_to_src_stage      (ref_tex, old_layout);
-	VkAccessFlags        src_access = _layout_to_access_flags(old_layout);
-
-	batch->src_stages |= src_stage;
-	batch->dst_stages |= dst_stage;
-
-	if (old_layout == new_layout) {
-		// Same-layout case (e.g. GENERAL→GENERAL): memory barrier only
-		batch->has_mem_barrier          = true;
-		batch->mem_barrier.srcAccessMask |= src_access;
-		batch->mem_barrier.dstAccessMask |= dst_access;
-	} else {
-		// Auto-flush if full
-		if (batch->image_count >= SKR_MAX_BATCHED_IMAGE_BARRIERS)
-			_skr_barrier_batch_flush(batch, cmd);
-
-		batch->image_barriers[batch->image_count++] = (VkImageMemoryBarrier){
-			.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.oldLayout           = old_layout,
-			.newLayout           = new_layout,
-			.srcAccessMask       = src_access,
-			.dstAccessMask       = dst_access,
-			.image               = ref_tex->image,
-			.subresourceRange    = {
-				.aspectMask     = ref_tex->aspect_mask,
-				.baseMipLevel   = 0,
-				.levelCount     = ref_tex->mip_levels,
-				.baseArrayLayer = 0,
-				.layerCount     = ref_tex->layer_count,
-			},
-		};
-	}
-
-	_skr_tex_transition_notify_layout(ref_tex, new_layout);
-}
-
-void _skr_barrier_batch_add_memory(_skr_barrier_batch_t* batch, VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	batch->has_mem_barrier            = true;
-	batch->mem_barrier.srcAccessMask |= src_access;
-	batch->mem_barrier.dstAccessMask |= dst_access;
-	batch->src_stages                |= src_stage;
-	batch->dst_stages                |= dst_stage;
-}
-
-void _skr_barrier_batch_flush(_skr_barrier_batch_t* batch, VkCommandBuffer cmd) {
-	if (batch->image_count == 0 && !batch->has_mem_barrier) return;
-
-	vkCmdPipelineBarrier(cmd,
-		batch->src_stages, batch->dst_stages, 0,
-		batch->has_mem_barrier ? 1 : 0, batch->has_mem_barrier ? &batch->mem_barrier : NULL,
-		0, NULL,
-		batch->image_count, batch->image_count > 0 ? batch->image_barriers : NULL);
-
-	_skr_barrier_batch_init(batch);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -592,14 +389,14 @@ static skr_err_ _skr_tex_upload_data(skr_tex_t* ref_tex, const skr_tex_data_t* d
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
 	// Transition to TRANSFER_DST
-	_skr_tex_transition(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	_skr_tex_from_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	// Copy all regions
 	vkCmdCopyBufferToImage(ctx.cmd, staging.buffer, ref_tex->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, data->mip_count, regions);
 
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
+	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
 	_skr_staging_retire(staging);
 	_skr_cmd_release(ctx.cmd);
@@ -722,10 +519,8 @@ static skr_err_ _skr_tex_create_yuv(skr_tex_fmt_ format, skr_tex_sampler_t sampl
 	out_tex->mip_levels        = 1;
 	out_tex->layer_count       = 1;
 	out_tex->aspect_mask       = VK_IMAGE_ASPECT_COLOR_BIT;
-	out_tex->current_layout    = VK_IMAGE_LAYOUT_UNDEFINED;
 	out_tex->rest_layout        = _skr_tex_rest_layout(out_tex);
-	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
-	out_tex->first_use         = true;
+	out_tex->needs_init         = true;
 	out_tex->ycbcr_conversion  = ycbcr_conversion;
 	out_tex->ycbcr_sampler     = ycbcr_sampler;
 	out_tex->sampler_settings  = sampler;
@@ -811,8 +606,7 @@ static skr_err_ _skr_tex_create_yuv(skr_tex_fmt_ format, skr_tex_sampler_t sampl
 				VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
-			out_tex->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			out_tex->first_use      = false;
+			out_tex->needs_init = false;
 
 			_skr_staging_retire(staging);
 			_skr_cmd_release(ctx.cmd);
@@ -1098,13 +892,8 @@ skr_err_ skr_tex_create(skr_tex_fmt_ format, skr_tex_flags_ flags, skr_tex_sampl
 		return mem_err;
 	}
 
-	// Initialize layout tracking BEFORE any transitions
-	// This must happen before _skr_tex_upload_data or _skr_tex_transition calls
-	// since those functions update current_layout
-	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
-	out_tex->first_use            = true;
+	out_tex->needs_init            = true;
 	// Transient discard optimization for non-readable depth/MSAA/in-tile (tile GPU optimization)
 	out_tex->is_transient_discard = (is_transient_candidate || (is_depth && !(flags & skr_tex_flags_readable)));
 
@@ -1122,7 +911,7 @@ skr_err_ skr_tex_create(skr_tex_fmt_ format, skr_tex_flags_ flags, skr_tex_sampl
 		// ever has to ask whether an image was used before
 		_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 		if (zero) _skr_tex_zero(ctx.cmd, out_tex);
-		_skr_tex_to_rest(ctx.cmd, out_tex);
+		_skr_tex_to_rest(ctx.cmd, out_tex, zero ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED);
 		_skr_cmd_release(ctx.cmd);
 	}
 
@@ -1205,10 +994,8 @@ skr_err_ _skr_tex_create_scratch(const skr_tex_t* template_src, skr_tex_t* out_t
 		return mem_err;
 	}
 
-	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
-	out_tex->first_use            = true;
+	out_tex->needs_init            = true;
 
 	vr = _skr_tex_create_view(out_tex, out_tex->image, _skr_tex_view_type(out_tex->flags), &out_tex->view);
 	if (vr != VK_SUCCESS) {
@@ -1371,13 +1158,13 @@ skr_err_ skr_tex_set_buffer(skr_tex_t* ref_tex, const skr_buffer_t* buffer, uint
 		VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 1, &barrier, 0, NULL, 0, NULL);
 
-	_skr_tex_transition(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	_skr_tex_from_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	vkCmdCopyBufferToImage(ctx.cmd, buffer->buffer, ref_tex->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mip_count, regions);
 
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
+	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
 	_skr_cmd_release(ctx.cmd);
 	_skr_free(regions);
@@ -1400,26 +1187,6 @@ void skr_tex_set_name(skr_tex_t* ref_tex, const char* name) {
 		snprintf(view_name, sizeof(view_name), "%s_array_view", name);
 		_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)ref_tex->array_view, view_name);
 	}
-}
-
-// Last-ditch transition when neither blit nor render mipgen can run: drives all
-// mips to a samplable layout using UNDEFINED as the source so the actual state
-// (which may be inconsistent across mips) doesn't matter. Discards mip 0
-// contents — callers of an unsupported format would have a broken texture
-// either way, but this prevents the cascade of layout-mismatch validation
-// errors that follows when downstream code samples the texture.
-static void _skr_tex_safe_transition_all_mips(skr_tex_t* ref_tex) {
-	VkImageLayout final_layout = _skr_tex_sample_layout(ref_tex);
-
-	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_transition_image_layout(ctx.cmd, ref_tex->image, ref_tex->aspect_mask,
-		0, ref_tex->mip_levels, ref_tex->layer_count,
-		VK_IMAGE_LAYOUT_UNDEFINED, final_layout,
-		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-		_SKR_SHADER_STAGES,
-		0, VK_ACCESS_SHADER_READ_BIT);
-	_skr_tex_transition_notify_layout(ref_tex, final_layout);
-	_skr_cmd_release(ctx.cmd);
 }
 
 void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_shader) {
@@ -1453,7 +1220,6 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 			return;
 		}
 		skr_log(skr_log_critical, "Mip filter shader has no stage usable with this texture; leaving mips ungenerated");
-		_skr_tex_safe_transition_all_mips(ref_tex);
 		return;
 	}
 
@@ -1498,13 +1264,13 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 	skr_log(skr_log_critical,
 		"Texture format doesn't support blit or color-attachment mipgen (skr_tex_fmt=%d, VkFormat=%d); pass a custom shader to skr_tex_generate_mips",
 		(int)ref_tex->format, (int)vk_format);
-	_skr_tex_safe_transition_all_mips(ref_tex);
 }
 
 // Caller (skr_tex_generate_mips) has already verified the format supports
 // BLIT_SRC/BLIT_DST and picked filter_mode based on SAMPLED_IMAGE_FILTER_LINEAR.
 static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, VkFilter filter_mode) {
-	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
+	_skr_cmd_ctx_t ctx   = _skr_cmd_acquire();
+	VkImageLayout  entry = _skr_tex_take_entry(ref_tex);
 
 	// Transition only mip 0 to TRANSFER_SRC — it has valid data that needs
 	// to be read. Higher mips may be in an inconsistent layout (e.g. after
@@ -1513,10 +1279,9 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 	// as old layout, which is valid regardless of actual layout.
 	_skr_transition_image_layout(ctx.cmd, ref_tex->image, ref_tex->aspect_mask,
 		0, 1, ref_tex->layer_count,
-		ref_tex->current_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		VK_ACCESS_MEMORY_WRITE_BIT,         VK_ACCESS_TRANSFER_READ_BIT);
-	ref_tex->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		entry, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		_tex_to_src_stage(ref_tex, entry), VK_PIPELINE_STAGE_TRANSFER_BIT,
+		_layout_to_access_flags(entry),      VK_ACCESS_TRANSFER_READ_BIT);
 
 	// Generate each mip level by blitting from the previous level
 	int32_t mip_width  = ref_tex->size.x;
@@ -1571,7 +1336,7 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 	}
 
 	// Transition back to shader read layout (automatic system handles this)
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
+	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
 	_skr_cmd_release(ctx.cmd);
 }
@@ -1768,6 +1533,7 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 	if (!ctx.cmd) return false;
+	VkImageLayout entry = _skr_tex_take_entry(ref_tex);
 
 	skr_buffer_t params_buffer;
 	uint32_t     aligned_stride = _skr_mipgen_build_params(material, shader, ref_tex, mip_levels, &params_buffer);
@@ -1785,9 +1551,9 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 		VkImageMemoryBarrier to_general[2] = {
 			{
 				.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-				.srcAccessMask       = _layout_to_access_flags(ref_tex->current_layout),
+				.srcAccessMask       = _layout_to_access_flags(entry),
 				.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-				.oldLayout           = ref_tex->current_layout,
+				.oldLayout           = entry,
 				.newLayout           = VK_IMAGE_LAYOUT_GENERAL,
 				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -1883,8 +1649,7 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 
 	// The image is uniformly in GENERAL now. For compute-flagged textures
 	// that IS the canonical sample layout; for anything else this moves it.
-	_skr_tex_transition_notify_layout(ref_tex, VK_IMAGE_LAYOUT_GENERAL);
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
+	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_GENERAL);
 
 	_skr_cmd_release(ctx.cmd);
 	skr_buffer_destroy(&params_buffer);
@@ -1982,8 +1747,7 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 			return;
 		}
 		// Scratch contents from any previous mipgen are discarded — treat as fresh.
-		scratch->current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-		scratch->first_use      = true;
+		scratch->needs_init      = true;
 	}
 
 	// Determine view type for layer rendering
@@ -2010,6 +1774,8 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 	skr_buffer_t params_buffer;
 	uint32_t     aligned_stride = _skr_mipgen_build_params(material, fragment_shader, ref_tex, mip_levels, &params_buffer);
 
+	VkImageLayout entry = _skr_tex_take_entry(ref_tex);
+
 	// Ensure ref_tex mip 0 is in SHADER_READ_ONLY so the first iteration can
 	// sample it, and that cross-submission writes are visible. Only touch mip 0
 	// per-mip: other mips may be in inconsistent layouts (e.g. after skr_renderer_blit
@@ -2023,9 +1789,9 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 		// moves the whole image to its canonical layout.
 		VkImageMemoryBarrier mip0_barrier = {
 			.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask       = _layout_to_access_flags(ref_tex->current_layout),
+			.srcAccessMask       = _layout_to_access_flags(entry),
 			.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout           = ref_tex->current_layout,
+			.oldLayout           = entry,
 			.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2247,12 +2013,8 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 		vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES, 0, 0, NULL, 0, NULL, 1, &final_barrier);
 	}
 
-	// Tracked layout now reflects the whole image in SHADER_READ_ONLY_OPTIMAL.
-	// For compute-flagged ref_tex, transition once more to GENERAL (the
-	// canonical sample layout). No-ops for regular sampled textures since
-	// current_layout already equals _skr_tex_sample_layout(ref_tex).
-	_skr_tex_transition_notify_layout(ref_tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	_skr_tex_transition_for_shader_read(ctx.cmd, ref_tex);
+	// The whole image is in SHADER_READ_ONLY now, which only differs from rest for compute textures
+	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 	_skr_scratch_release(scratch);
 	_skr_cmd_release    (ctx.cmd);
@@ -2680,10 +2442,8 @@ skr_err_ skr_tex_create_external_vk(skr_tex_external_info_t info, skr_tex_t* out
 	out_tex->is_external = !info.owns_image;  // If we don't own it, it's external
 
 	// Layout tracking
-	out_tex->current_layout       = info.current_layout;
 	out_tex->rest_layout         = info.current_layout != VK_IMAGE_LAYOUT_UNDEFINED ? info.current_layout : _skr_tex_rest_layout(out_tex);
-	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
-	out_tex->first_use            = false;
+	out_tex->needs_init           = info.current_layout == VK_IMAGE_LAYOUT_UNDEFINED; // adopted images can't be touched until their owner hands them over
 	out_tex->is_transient_discard = false;
 
 	// Create or use provided image view
@@ -2753,9 +2513,8 @@ skr_err_ skr_tex_update_external(skr_tex_t* ref_tex, skr_tex_external_update_t u
 	}
 
 	// Update layout tracking
-	ref_tex->current_layout = update.current_layout;
 	ref_tex->rest_layout    = update.current_layout != VK_IMAGE_LAYOUT_UNDEFINED ? update.current_layout : _skr_tex_rest_layout(ref_tex);
-	ref_tex->first_use      = false;
+	ref_tex->needs_init     = update.current_layout == VK_IMAGE_LAYOUT_UNDEFINED;
 
 	return skr_err_success;
 }
@@ -2962,10 +2721,8 @@ skr_err_ skr_tex_create_external_gl(skr_tex_external_gl_info_t info, skr_tex_t* 
 	out_tex->is_external = false;  // We own the imported memory
 
 	// Layout tracking
-	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
-	out_tex->first_use            = true;
+	out_tex->needs_init            = true;
 	out_tex->is_transient_discard = false;
 
 	// Sampler
@@ -2974,7 +2731,7 @@ skr_err_ skr_tex_create_external_gl(skr_tex_external_gl_info_t info, skr_tex_t* 
 	out_tex->bind_uid         = _skr_uid_new();
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_tex_to_rest(ctx.cmd, out_tex);
+	_skr_tex_init(ctx.cmd, out_tex);
 	_skr_cmd_release(ctx.cmd);
 
 	return skr_err_success;
@@ -3183,10 +2940,8 @@ skr_err_ skr_tex_create_external_dma(skr_tex_external_dma_info_t info, skr_tex_t
 	out_tex->is_external = false; // We own the imported memory
 
 	// Layout tracking
-	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
-	out_tex->first_use            = true;
+	out_tex->needs_init            = true;
 	out_tex->is_transient_discard = false;
 
 	// YCbCr tracking
@@ -3199,7 +2954,7 @@ skr_err_ skr_tex_create_external_dma(skr_tex_external_dma_info_t info, skr_tex_t
 	out_tex->bind_uid         = _skr_uid_new();
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_tex_to_rest(ctx.cmd, out_tex);
+	_skr_tex_init(ctx.cmd, out_tex);
 	_skr_cmd_release(ctx.cmd);
 
 	return skr_err_success;
@@ -3448,10 +3203,8 @@ skr_err_ skr_tex_create_external_ahb(skr_tex_external_ahb_info_t info, skr_tex_t
 	out_tex->ycbcr_sampler    = ycbcr_sampler;
 
 	// Layout tracking
-	out_tex->current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->current_queue_family = _skr_vk.graphics_queue_family;
-	out_tex->first_use            = true;
+	out_tex->needs_init            = true;
 	out_tex->is_transient_discard = false;
 
 	// Sampler: use the YCbCr immutable sampler if created, otherwise use the sampler cache
@@ -3465,7 +3218,7 @@ skr_err_ skr_tex_create_external_ahb(skr_tex_external_ahb_info_t info, skr_tex_t
 	out_tex->bind_uid = _skr_uid_new();
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_tex_to_rest(ctx.cmd, out_tex);
+	_skr_tex_init(ctx.cmd, out_tex);
 	_skr_cmd_release(ctx.cmd);
 
 	return skr_err_success;
@@ -3517,10 +3270,10 @@ skr_err_ skr_tex_copy(const skr_tex_t* src, skr_tex_t* dst,
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
 	// Transition source to TRANSFER_SRC_OPTIMAL
-	_skr_tex_transition(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	_skr_tex_from_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 
 	// Transition destination to TRANSFER_DST_OPTIMAL
-	_skr_tex_transition(ctx.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	_skr_tex_from_rest(ctx.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	if (is_resolve) {
 		// MSAA resolve
@@ -3573,8 +3326,8 @@ skr_err_ skr_tex_copy(const skr_tex_t* src, skr_tex_t* dst,
 	}
 
 	// Transition both back to shader-readable layouts
-	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)src);
-	_skr_tex_transition_for_shader_read(ctx.cmd, dst);
+	_skr_tex_to_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	_skr_tex_to_rest(ctx.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -3604,10 +3357,10 @@ skr_err_ skr_tex_create_copy(const skr_tex_t* src, skr_tex_fmt_ format, skr_tex_
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
 	// Transition source to TRANSFER_SRC_OPTIMAL
-	_skr_tex_transition(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	_skr_tex_from_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 
 	// Transition destination to TRANSFER_DST_OPTIMAL
-	_skr_tex_transition(ctx.cmd, out_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	_skr_tex_from_rest(ctx.cmd, out_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	// For MSAA resolve, we can only resolve mip 0 (MSAA textures typically have 1 mip)
 	uint32_t mip_count = is_resolve ? 1 : src->mip_levels;
@@ -3667,8 +3420,8 @@ skr_err_ skr_tex_create_copy(const skr_tex_t* src, skr_tex_fmt_ format, skr_tex_
 	}
 
 	// Transition both back to shader-readable layouts
-	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)src);
-	_skr_tex_transition_for_shader_read(ctx.cmd, out_tex);
+	_skr_tex_to_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	_skr_tex_to_rest(ctx.cmd, out_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -3739,7 +3492,7 @@ skr_err_ skr_tex_readback(const skr_tex_t* tex, uint32_t mip_level, uint32_t arr
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
 	// Transition texture to TRANSFER_SRC_OPTIMAL
-	_skr_tex_transition(ctx.cmd, (skr_tex_t*)tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	_skr_tex_from_rest(ctx.cmd, (skr_tex_t*)tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 
 	// Copy image to buffer
@@ -3763,7 +3516,7 @@ skr_err_ skr_tex_readback(const skr_tex_t* tex, uint32_t mip_level, uint32_t arr
 	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host_barrier, 0, NULL);
 
 	// Transition texture back to shader-readable
-	_skr_tex_transition_for_shader_read(ctx.cmd, (skr_tex_t*)tex);
+	_skr_tex_to_rest(ctx.cmd, (skr_tex_t*)tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
 	// Get future before releasing command buffer
 	skr_future_t future = skr_future_get();

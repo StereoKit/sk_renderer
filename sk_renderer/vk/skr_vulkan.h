@@ -99,14 +99,8 @@ typedef struct skr_tex_t {
 	VkImageAspectFlags     aspect_mask;      // Depth bit for depth textures, color bit for color textures
 	VkImageUsageFlags      usage;            // Adopted images carry only the bits their flags promise
 
-	// Automatic layout transition tracking. current_layout is the actual GPU
-	// layout right now — used as oldLayout for the next barrier and to skip
-	// no-op transitions. Not consulted for descriptor writes (those derive
-	// from _skr_tex_sample_layout) or renderpass attachment layouts.
-	VkImageLayout          current_layout;       // Current image layout (tracked automatically)
 	VkImageLayout          rest_layout;          // Every operation leaves the image here; fixed at creation, see _skr_tex_rest_layout
-	uint32_t               current_queue_family; // Current queue family owner
-	bool                   first_use;            // True until first transition (allows UNDEFINED optimization)
+	bool                   needs_init;           // Still UNDEFINED: nothing has transitioned it since creation
 	bool                   is_transient_discard; // True for non-readable depth/MSAA (always use UNDEFINED)
 	bool                   is_external;          // True if image/memory are externally owned (don't destroy)
 	bool                   external_prior_use;   // Last touched outside our queue timeline, see _tex_to_src_stage

@@ -454,10 +454,8 @@ static bool _skr_surface_create_swapchain(VkDevice device, VkPhysicalDevice phys
 
 		// Initialize layout tracking for swapchain images
 		// Swapchain images start in UNDEFINED, render pass will transition them
-		ref_surface->images[i].current_layout       = VK_IMAGE_LAYOUT_UNDEFINED;
 		ref_surface->images[i].rest_layout          = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-		ref_surface->images[i].current_queue_family = graphics_queue_family;
-		ref_surface->images[i].first_use            = true;
+		ref_surface->images[i].needs_init            = true;
 		ref_surface->images[i].is_transient_discard = false;  // Swapchain images are not transient
 		ref_surface->images[i].external_prior_use   = true;  // The presentation engine
 

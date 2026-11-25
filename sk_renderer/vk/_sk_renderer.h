@@ -497,31 +497,11 @@ void                  _skr_append_material_config           (char* ref_str, size
 void                  _skr_append_renderpass_config         (char* ref_str, size_t str_size, const skr_pipeline_renderpass_key_t* rp_key);
 void                  _skr_log_descriptor_writes            (const VkWriteDescriptorSet* writes, uint32_t write_ct, uint32_t buffer_ct, uint32_t image_ct);
 
-// Barrier batch collector — accumulates barriers and flushes in one vkCmdPipelineBarrier
-#define SKR_MAX_BATCHED_IMAGE_BARRIERS 32
-typedef struct {
-	VkImageMemoryBarrier image_barriers[SKR_MAX_BATCHED_IMAGE_BARRIERS];
-	uint32_t             image_count;
-	VkMemoryBarrier      mem_barrier;
-	bool                 has_mem_barrier;
-	VkPipelineStageFlags src_stages;
-	VkPipelineStageFlags dst_stages;
-} _skr_barrier_batch_t;
-
-void                  _skr_barrier_batch_init               (_skr_barrier_batch_t* batch);
-void                  _skr_barrier_batch_add                (_skr_barrier_batch_t* batch, VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
-void                  _skr_barrier_batch_add_memory         (_skr_barrier_batch_t* batch, VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
-void                  _skr_barrier_batch_flush              (_skr_barrier_batch_t* batch, VkCommandBuffer cmd);
-
-// Automatic layout transition system
-void                  _skr_tex_transition                   (VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
-void                  _skr_tex_barrier                      (VkCommandBuffer cmd, skr_tex_t* ref_tex, VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
-void                  _skr_tex_transition_for_shader_read   (VkCommandBuffer cmd, skr_tex_t* ref_tex);
-void                  _skr_tex_transition_for_storage       (VkCommandBuffer cmd, skr_tex_t* ref_tex);
-void                  _skr_tex_to_rest                      (VkCommandBuffer cmd, skr_tex_t* ref_tex);
-void                  _skr_tex_transition_queue_family      (VkCommandBuffer cmd, skr_tex_t* ref_tex, uint32_t src_queue_family, uint32_t dst_queue_family, VkImageLayout layout);
-void                  _skr_tex_transition_notify_layout     (      skr_tex_t* ref_tex, VkImageLayout new_layout);  // Called after render pass implicit transitions
-bool                  _skr_tex_needs_transition             (const skr_tex_t*     tex, uint8_t type); // Check if texture needs transition for given type (0=shader_read, 1=storage)
+// Images sit at rest_layout between operations; an operation leaves its images there
+void                  _skr_tex_layout_barrier               (VkCommandBuffer cmd, const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
+void                  _skr_tex_from_rest                    (VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
+void                  _skr_tex_to_rest                      (VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout old_layout);
+void                  _skr_tex_init                         (VkCommandBuffer cmd, skr_tex_t* ref_tex);
 VkImageLayout         _skr_tex_sample_layout                (const skr_tex_t*     tex); // Canonical layout for sampling a sk_renderer-owned texture (matches descriptor imageLayout)
 const skr_tex_t*      _skr_tex_array_view_src               (const skr_tex_t*     tex);
 VkImageLayout         _skr_tex_rest_layout                  (const skr_tex_t*     tex); // Layout every operation leaves the image in, from its flags
