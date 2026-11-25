@@ -825,13 +825,15 @@ static bool _skr_list_bind_descriptors(const _skr_cmd_ctx_t* ctx, const skr_rend
 	if ((item->flags & skr_item_flag_instance_buffer) && instance_bump.buffer)
 		_skr_write_buffer(&desc, SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot, true,  instance_bump.buffer, instance_bump.uid, instance_bump.offset, instance_range);
 
+	// Anything else at the instance register, like a Texture2D, binds normally
 	const int32_t ignore_slots[] = {
-		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot,
 		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot,
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot };
+		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot,
+		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot };
+	int32_t ignore_ct = (item->flags & skr_item_flag_instance_buffer) ? 3 : 2;
 
 	const skr_material_bind_t* binds = _skr_bind_pool_get(item->bind_start);
-	int32_t fail_idx = _skr_material_add_writes(binds, item->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
+	int32_t fail_idx = _skr_material_add_writes(binds, item->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, ignore_ct, &desc);
 	if (fail_idx >= 0) {
 		int32_t       slot = binds[fail_idx].bind.slot;
 		skr_register_ type = (skr_register_)binds[fail_idx].bind.register_type;
@@ -1016,14 +1018,15 @@ void skr_renderer_draw_mesh_immediate(skr_mesh_t* mesh, skr_material_t* material
 
 	// No system buffer or instance buffer for immediate draws
 	const int32_t ignore_slots[] = {
-		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot,
 		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.material_slot,
-		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot };
+		SKSC_SLOT_CONSTANT + _skr_vk.bind_settings.system_slot,
+		SKSC_SLOT_TEXTURE  + _skr_vk.bind_settings.instance_slot };
+	int32_t ignore_ct = material->instance_buffer_stride > 0 ? 3 : 2;
 
 	// Add material texture and buffer bindings
 	const sksc_shader_meta_t* meta = &material->key.shader->meta;
 
-	int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, sizeof(ignore_slots)/sizeof(ignore_slots[0]), &desc);
+	int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), ignore_slots, ignore_ct, &desc);
 	if (fail_idx >= 0) {
 		skr_log(skr_log_critical, "Immediate draw missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
 		_skr_cmd_release(cmd);

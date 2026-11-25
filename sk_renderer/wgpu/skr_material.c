@@ -308,7 +308,7 @@ skr_err_ skr_material_create(skr_material_info_t info, skr_material_t* out_mater
 	uint32_t instance_slot = _skr_bump_slots(meta, (uint8_t)(skr_stage_vertex | skr_stage_pixel)).instance;
 	out_material->instance_buffer_stride = 0;
 	for (uint32_t i = 0; i < meta->resource_count; i++)
-		if (meta->resources[i].bind.slot == instance_slot && meta->resources[i].bind.stage_bits != 0)
+		if (meta->resources[i].bind.slot == instance_slot && meta->resources[i].bind.register_type == skr_register_read_buffer && meta->resources[i].bind.stage_bits != 0)
 			out_material->instance_buffer_stride = meta->resources[i].element_size;
 
 	out_material->pipeline_material_idx = _skr_pipeline_register_material(&out_material->key);
