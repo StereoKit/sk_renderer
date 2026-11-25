@@ -328,6 +328,7 @@ int main(int argc, char* argv[]) {
 	int  start_scene   = -1;  // -1 = use default, >= 0 = start with this scene
 	int  resolve_mode  = -1;  // -1 = use default, >= 0 = enum resolve_mode_ index
 	int  msaa          = -1;  // -1 = use default, 1 = off, 2/4/8 = sample count
+	int  viewport_pct  = 0;   // 0 = use default, else the active viewport as 25 to 100 percent
 	bool test_all      = false;
 	bool cycle_resolve = false;  // Step through every resolve mode transition (stale-cache regression)
 	int  run_ahead     = -1;     // pacer_run_ahead_ index
@@ -350,6 +351,8 @@ int main(int argc, char* argv[]) {
 			resolve_mode = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "-msaa") == 0 && i + 1 < argc) {
 			msaa = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "-viewport") == 0 && i + 1 < argc) {
+			viewport_pct = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "-cycleresolve") == 0) {
 			cycle_resolve = true;
 		} else if (strcmp(argv[i], "-runahead") == 0 && i + 1 < argc) {
@@ -527,6 +530,8 @@ int main(int argc, char* argv[]) {
 		app_set_resolve_mode(app, resolve_mode);
 	if (app && msaa >= 1)
 		app_set_msaa(app, msaa);
+	if (app && viewport_pct > 0)
+		app_set_viewport_scale(app, viewport_pct / 100.0f);
 	// Direct scanout makes two frames of run ahead safe; through a compositor
 	// the default stays at the swapchain's depth
 #ifdef __ANDROID__

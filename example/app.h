@@ -35,6 +35,7 @@ int32_t app_scene_count(app_t* app);
 void    app_set_resolve_mode  (app_t* app, int32_t mode);     // enum resolve_mode_ index, see resolve_mode_names
 int32_t app_resolve_mode_count(void);                         // resolve_mode_max, the exclusive upper bound
 void    app_set_msaa          (app_t* app, int32_t samples);  // 1 = MSAA off; call before the first frame
+void    app_set_viewport_scale(app_t* app, float scale);      // 0.25 to 1, the active viewport within the render target
 
 // Input handling
 void app_key_press     (app_t* app, app_key_ key);

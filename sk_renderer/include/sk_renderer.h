@@ -679,7 +679,7 @@ typedef struct skr_pass_t {
 	float       clear_depth;
 	uint32_t    clear_stencil;
 	skr_rect_t  viewport;
-	skr_recti_t scissor;
+	skr_recti_t scissor;            // Also bounds clears and resolves; after a clear or discard, pixels outside it are undefined. Zero = whole target.
 	int32_t     view_count;         // Number of views to render (1 = single, 2 = stereo, etc.)
 	bool        views_correlated;  // True if views see the same geometry from different viewpoints
 	                                // (VR stereo). False for cubemap faces or independent layers.

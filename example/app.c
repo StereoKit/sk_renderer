@@ -609,6 +609,11 @@ int32_t app_resolve_mode_count(void) {
 	return resolve_mode_max;
 }
 
+void app_set_viewport_scale(app_t* app, float scale) {
+	if (!app) return;
+	app->viewport_scale = scale < 0.25f ? 0.25f : (scale > 1.0f ? 1.0f : scale);
+}
+
 void app_set_msaa(app_t* app, int32_t samples) {
 	if (!app || samples < 1 || samples > skr_get_max_msaa_samples()) return;
 	app->msaa = samples;
@@ -906,8 +911,10 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 
 	// Upscale: offscreen → swapchain at full window resolution
 	if (upscale_src && skr_material_is_valid(&app->upscale_mat)) {
-		float uv_scale[4] = { (float)view_w / (float)render_w, (float)view_h / (float)render_h, 0, 0 };
-		skr_material_set_params(&app->upscale_mat, uv_scale, sizeof(uv_scale));
+		float uv_params[4] = {
+			(float) view_w         / (float)render_w, (float) view_h         / (float)render_h,
+			((float)view_w - 0.5f) / (float)render_w, ((float)view_h - 0.5f) / (float)render_h };
+		skr_material_set_params(&app->upscale_mat, uv_params, sizeof(uv_params));
 		skr_material_set_tex   (&app->upscale_mat, "src_tex", upscale_src);
 		skr_renderer_blit(&app->upscale_mat, render_target, (skr_recti_t){0, 0, width, height});
 	}

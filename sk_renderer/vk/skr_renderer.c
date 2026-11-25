@@ -310,7 +310,19 @@ static VkAttachmentLoadOp _skr_color_load_op(skr_clear_ clear) {
 	return VK_ATTACHMENT_LOAD_OP_LOAD;
 }
 
-void skr_renderer_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask) {
+// Clears, resolves and stores only touch the render area, which on a tiler also
+// limits the tiles binned. A zero scissor means the whole attachment.
+static VkRect2D _skr_render_area(skr_recti_t scissor, uint32_t width, uint32_t height) {
+	int32_t x0 = scissor.x > 0 ? scissor.x : 0;
+	int32_t y0 = scissor.y > 0 ? scissor.y : 0;
+	int32_t x1 = scissor.x + scissor.w < (int32_t)width  ? scissor.x + scissor.w : (int32_t)width;
+	int32_t y1 = scissor.y + scissor.h < (int32_t)height ? scissor.y + scissor.h : (int32_t)height;
+	if (scissor.w <= 0 || scissor.h <= 0 || x1 <= x0 || y1 <= y0)
+		return (VkRect2D){ .extent = { width, height } };
+	return (VkRect2D){ { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
+}
+
+static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask, skr_recti_t area_scissor) {
 	// Require at least one attachment (color or depth)
 	if (!color && !depth) return;
 
@@ -434,9 +446,7 @@ void skr_renderer_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_
 		.framebuffer     = framebuffer,
 		.clearValueCount = clear_value_count,
 		.pClearValues    = clear_values,
-		.renderArea      = {
-			.extent = {render_width, render_height}
-		},
+		.renderArea      = _skr_render_area(area_scissor, render_width, render_height),
 	}, VK_SUBPASS_CONTENTS_INLINE);
 
 	// Notify automatic system about render pass implicit layout transitions
@@ -456,6 +466,10 @@ void skr_renderer_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_
 	_skr_vk.current_resolve_texture = (opt_resolve && rp_key.samples > VK_SAMPLE_COUNT_1_BIT) ? opt_resolve : NULL;
 
 	_skr_cmd_release(cmd);
+}
+
+void skr_renderer_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask) {
+	_skr_begin_pass(color, depth, opt_resolve, clear, clear_color, clear_depth, clear_stencil, view_mask, correlation_mask, (skr_recti_t){0});
 }
 
 void skr_renderer_end_pass(void) {
@@ -1102,7 +1116,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 
 	// --- Single-subpass path (no postfx, no manual resolve) ---
 	if (pass->postfx_count == 0 && !has_resolve) {
-		skr_renderer_begin_pass(pass->color, pass->depth, pass->resolve, pass->clear, pass->clear_color, pass->clear_depth, pass->clear_stencil, view_mask, correlation);
+		_skr_begin_pass(pass->color, pass->depth, pass->resolve, pass->clear, pass->clear_color, pass->clear_depth, pass->clear_stencil, view_mask, correlation, pass->scissor);
 		skr_renderer_set_viewport(pass->viewport);
 		skr_renderer_set_scissor (pass->scissor);
 		for (uint32_t i = 0; i < pass->draw_count; i++)
@@ -1440,7 +1454,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 			.framebuffer     = framebuffer,
 			.clearValueCount = clear_count,
 			.pClearValues    = clear_values,
-			.renderArea      = { .extent = {render_width, render_height} },
+			.renderArea      = _skr_render_area(pass->scissor, render_width, render_height),
 		}, VK_SUBPASS_CONTENTS_INLINE);
 
 		// Notify layout tracking
