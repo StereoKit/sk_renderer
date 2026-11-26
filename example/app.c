@@ -519,6 +519,10 @@ void app_destroy(app_t* app) {
 			app->gpu_time_min_ms, app->gpu_time_max_ms,
 			app->gpu_time_samples);
 	}
+	skr_gpu_scope_t scopes[8];
+	uint32_t        scope_count = skr_renderer_get_gpu_scopes(scopes, 8);
+	for (uint32_t i = 0; i < scope_count; i++)
+		su_log(su_log_info, "GPU scope %s: %.3f ms (last frame)", scopes[i].name, scopes[i].gpu_ns / 1000000.0);
 
 	// Destroy current scene
 	if (app->scene_current) {
@@ -683,6 +687,7 @@ void app_add_timing(app_t* app, const skr_frame_timing_t* opt_frame, const skr_p
 
 void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t height) {
 	if (!app || !app->scene_current) return;
+	skr_gpu_scope_begin("Scene");
 
 	// Force render target recreation when settings change that affect texture flags/sizes
 	bool needs_upscale   = (app->render_scale < 1.0f) || (app->viewport_scale < 1.0f);
@@ -919,7 +924,10 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 		skr_renderer_blit(&app->upscale_mat, render_target, (skr_recti_t){0, 0, width, height});
 	}
 
+	skr_gpu_scope_end();
+
 	// ImGui: always renders to swapchain at native resolution (sharp UI)
+	skr_gpu_scope_begin("UI");
 	skr_tex_t* imgui_target = upscale_src ? render_target
 		: (use_postfx || use_manual_resolve || use_wide_kernel || use_oled_subpixel || use_halation) ? render_target
 		: (resolve_target ? resolve_target : color_target);
@@ -928,6 +936,7 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 	skr_renderer_set_scissor ((skr_recti_t){0, 0, width, height});
 	ImGui_ImplSkRenderer_RenderDrawData(width, height);
 	skr_renderer_end_pass();
+	skr_gpu_scope_end();
 }
 
 static ImU32 _rgba(float r, float g, float b, float a) {
@@ -1153,6 +1162,10 @@ void app_render_imgui(app_t* app, skr_tex_t* render_target, int32_t width, int32
 	if (cpu_ms > 0.0f) app->cpu_ema = app->cpu_ema > 0.0f ? app->cpu_ema + ema_a * (cpu_ms - app->cpu_ema) : cpu_ms;
 
 	igText("Frame Time: %05.2f ms (%5.1f FPS)", app->frame_ema, 1000.0f / app->frame_ema);
+	skr_gpu_scope_t scopes[8];
+	uint32_t        scope_count = skr_renderer_get_gpu_scopes(scopes, 8);
+	for (uint32_t i = 0; i < scope_count; i++)
+		igText("%*sGPU %s: %.2f ms", (int)scopes[i].depth * 2 + 2, "", scopes[i].name, scopes[i].gpu_ns / 1000000.0);
 
 	ImVec2 content_region = igGetContentRegionAvail();
 	_draw_timeline(app, content_region.x);

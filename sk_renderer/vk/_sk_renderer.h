@@ -306,6 +306,9 @@ typedef struct {
 // A frame split by skr_cmd_flush times each submission separately, so idle gaps between them don't count
 #define _SKR_FRAME_SEGMENTS 4
 #define _SKR_FRAME_QUERIES  (_SKR_FRAME_SEGMENTS * 2)
+#define _SKR_GPU_SCOPES     32
+#define _SKR_GPU_SCOPE_DEPTH 8
+#define _SKR_FLIGHT_QUERIES (_SKR_FRAME_QUERIES + _SKR_GPU_SCOPES * 2) // frame segments, then scope begin/end pairs
 
 typedef struct {
 	VkInstance               instance;
@@ -417,6 +420,17 @@ typedef struct {
 	uint32_t                 max_storage_size;       // maxStorageBufferRange, capped by maxMemoryAllocationSize
 	uint64_t                 frame_timestamps[SKR_MAX_FRAMES_IN_FLIGHT][_SKR_FRAME_QUERIES];  // [frame][segment start/end pairs]
 	uint32_t                 frame_segments  [SKR_MAX_FRAMES_IN_FLIGHT];  // submissions the frame's timestamps cover
+	skr_gpu_scope_t          scopes          [SKR_MAX_FRAMES_IN_FLIGHT][_SKR_GPU_SCOPES];  // gpu_ns filled at readback
+	uint32_t                 scope_count     [SKR_MAX_FRAMES_IN_FLIGHT];
+	int32_t                  scope_open      [_SKR_GPU_SCOPE_DEPTH];  // the frame's open scopes, -1 for one that wasn't recorded
+	uint32_t                 scope_open_count;
+	uint32_t                 scope_overflow;     // begins past _SKR_GPU_SCOPE_DEPTH, which their ends unwind first
+	int32_t                  scope_late      [_SKR_GPU_SCOPES];  // ended inside a render pass, so frame_end writes their ends
+	uint32_t                 scope_late_count;
+	skr_gpu_scope_t          scope_results   [_SKR_GPU_SCOPES];  // the frame last_frame_timing reports
+	uint32_t                 scope_result_count;
+	bool                     scope_warned;
+	bool                     has_timestamps;
 
 	// CPU timing (wall-clock time for frame work, excluding vsync)
 	uint64_t                 cpu_frame_start_ns  [SKR_MAX_FRAMES_IN_FLIGHT];

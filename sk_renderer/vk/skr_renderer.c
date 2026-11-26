@@ -123,10 +123,75 @@ void skr_renderer_frame_begin(void) {
 	_skr_vk.cpu_frame_start_ns[_skr_vk.flight_idx] = _skr_time_get_ns();
 	_skr_vk.cpu_frame_wait_ns [_skr_vk.flight_idx] = 0;  // Reset wait time accumulator
 
-	uint32_t query_start = _skr_vk.flight_idx * _SKR_FRAME_QUERIES;
-	vkCmdResetQueryPool(cmd, _skr_vk.timestamp_pool, query_start, _SKR_FRAME_QUERIES);
+	uint32_t query_start = _skr_vk.flight_idx * _SKR_FLIGHT_QUERIES;
+	vkCmdResetQueryPool(cmd, _skr_vk.timestamp_pool, query_start, _SKR_FLIGHT_QUERIES);
 	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _skr_vk.timestamp_pool, query_start);
 	_skr_vk.frame_segments[_skr_vk.flight_idx] = 1;
+	_skr_vk.scope_count   [_skr_vk.flight_idx] = 0;
+	_skr_vk.scope_open_count                   = 0;
+	_skr_vk.scope_overflow                     = 0;
+	_skr_vk.scope_late_count                   = 0;
+}
+
+static void _skr_scope_warn(const char* problem) {
+	if (_skr_vk.scope_warned) return;
+	_skr_vk.scope_warned = true;
+	skr_log(skr_log_warning, "skr_gpu_scope: %s", problem);
+}
+
+static uint32_t _skr_scope_query(uint32_t scope, bool end) {
+	return _skr_vk.flight_idx * _SKR_FLIGHT_QUERIES + _SKR_FRAME_QUERIES + scope * 2 + (end ? 1 : 0);
+}
+
+// Scope state belongs to the frame thread, so other callers leave it untouched
+static bool _skr_scope_on_frame(void) {
+	if (_skr_vk.in_frame && _skr_cmd_get_thread()->thread_idx == _skr_load_u32(&_skr_vk.main_pool_idx)) return true;
+	_skr_scope_warn("called outside the frame thread's frame, ignored");
+	return false;
+}
+
+void skr_gpu_scope_begin(const char* name) {
+	if (!_skr_scope_on_frame()) return;
+	if (_skr_vk.scope_open_count >= _SKR_GPU_SCOPE_DEPTH) { _skr_vk.scope_overflow++; _skr_scope_warn("nested more than 8 deep, ignored"); return; }
+
+	// A scope that can't be timed still opens, so its end stays matched
+	int32_t   recorded = -1;
+	uint32_t* count    = &_skr_vk.scope_count[_skr_vk.flight_idx];
+	if      (_skr_vk.current_color_texture != NULL)    _skr_scope_warn("began inside a render pass, ignored");
+	else if (*count >= _SKR_GPU_SCOPES)                _skr_scope_warn("more than 32 scopes this frame, ignored");
+	else if (_skr_vk.has_timestamps) {
+		recorded = (int32_t)*count;
+		*count  += 1;
+		skr_gpu_scope_t* scope = &_skr_vk.scopes[_skr_vk.flight_idx][recorded];
+		*scope = (skr_gpu_scope_t){ .depth = _skr_vk.scope_open_count };
+		snprintf(scope->name, sizeof(scope->name), "%s", name);
+		VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _skr_vk.timestamp_pool, _skr_scope_query((uint32_t)recorded, false));
+		_skr_cmd_release(cmd);
+	}
+	_skr_vk.scope_open[_skr_vk.scope_open_count++] = recorded;
+}
+
+void skr_gpu_scope_end(void) {
+	if (!_skr_scope_on_frame()) return;
+	if (_skr_vk.scope_overflow   >  0) { _skr_vk.scope_overflow--; return; }
+	if (_skr_vk.scope_open_count == 0) { _skr_scope_warn("end without a begin"); return; }
+	int32_t recorded = _skr_vk.scope_open[--_skr_vk.scope_open_count];
+	if (recorded < 0) return;
+	if (_skr_vk.current_color_texture != NULL) {
+		_skr_vk.scope_late[_skr_vk.scope_late_count++] = recorded;
+		_skr_scope_warn("ended inside a render pass, so it runs to the frame's end");
+		return;
+	}
+	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _skr_vk.timestamp_pool, _skr_scope_query((uint32_t)recorded, true));
+	_skr_cmd_release(cmd);
+}
+
+uint32_t skr_renderer_get_gpu_scopes(skr_gpu_scope_t* out_scopes, uint32_t max_count) {
+	uint32_t count = _skr_vk.scope_result_count < max_count ? _skr_vk.scope_result_count : max_count;
+	memcpy(out_scopes, _skr_vk.scope_results, count * sizeof(skr_gpu_scope_t));
+	return count;
 }
 
 // skr_cmd_flush on the frame thread: closes the segment recorded in cmd, or
@@ -135,7 +200,7 @@ void skr_renderer_frame_begin(void) {
 void _skr_frame_segment_split(VkCommandBuffer cmd, bool opening) {
 	uint32_t* segments = &_skr_vk.frame_segments[_skr_vk.flight_idx];
 	if (*segments >= _SKR_FRAME_SEGMENTS) return;
-	uint32_t query = _skr_vk.flight_idx * _SKR_FRAME_QUERIES + *segments * 2;
+	uint32_t query = _skr_vk.flight_idx * _SKR_FLIGHT_QUERIES + *segments * 2;
 	if (opening) {
 		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _skr_vk.timestamp_pool, query);
 		*segments += 1;
@@ -154,7 +219,15 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 
-	uint32_t last_end = _skr_vk.flight_idx * _SKR_FRAME_QUERIES + _skr_vk.frame_segments[_skr_vk.flight_idx] * 2 - 1;
+	// Scopes still open, or ended where no timestamp could go, end with the frame
+	if (_skr_vk.scope_open_count > 0) _skr_scope_warn("left open at frame end, so it runs to the frame's end");
+	while (_skr_vk.scope_open_count > 0) {
+		int32_t recorded = _skr_vk.scope_open[--_skr_vk.scope_open_count];
+		if (recorded >= 0) _skr_vk.scope_late[_skr_vk.scope_late_count++] = recorded;
+	}
+	for (uint32_t i = 0; i < _skr_vk.scope_late_count; i++)
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _skr_vk.timestamp_pool, _skr_scope_query((uint32_t)_skr_vk.scope_late[i], true));
+	uint32_t last_end = _skr_vk.flight_idx * _SKR_FLIGHT_QUERIES + _skr_vk.frame_segments[_skr_vk.flight_idx] * 2 - 1;
 	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _skr_vk.timestamp_pool, last_end);
 	_skr_cmd_release(cmd);
 
@@ -194,7 +267,7 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 	// Read timestamps from N-frames-ago (triple buffering delay)
 	if (_skr_vk.frame >= SKR_MAX_FRAMES_IN_FLIGHT) {
 		uint32_t prev_flight = (_skr_vk.flight_idx + 1) % SKR_MAX_FRAMES_IN_FLIGHT;
-		uint32_t query_start = prev_flight * _SKR_FRAME_QUERIES;
+		uint32_t query_start = prev_flight * _SKR_FLIGHT_QUERIES;
 		uint32_t query_count = _skr_vk.frame_segments[prev_flight] * 2;
 
 		VkResult result = vkGetQueryPoolResults(
@@ -222,6 +295,18 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 		}
 		_skr_vk.last_frame_timing       = timing;
 		_skr_vk.last_frame_timing_valid = true;
+
+		uint32_t scope_count = _skr_vk.scope_count[prev_flight];
+		uint64_t stamps[_SKR_GPU_SCOPES * 2];
+		_skr_vk.scope_result_count = 0;
+		if (scope_count > 0 && vkGetQueryPoolResults(_skr_vk.device, _skr_vk.timestamp_pool, query_start + _SKR_FRAME_QUERIES, scope_count * 2,
+		                                             sizeof(stamps), stamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+			for (uint32_t s = 0; s < scope_count; s++) {
+				_skr_vk.scope_results[s]        = _skr_vk.scopes[prev_flight][s];
+				_skr_vk.scope_results[s].gpu_ns = (uint64_t)((double)(stamps[s * 2 + 1] - stamps[s * 2]) * (double)_skr_vk.timestamp_period);
+			}
+			_skr_vk.scope_result_count = scope_count;
+		}
 
 		// The present that frame fed learns when its rendering finished, so
 		// the record is complete on every tier, not only with present timing

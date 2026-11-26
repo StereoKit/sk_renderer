@@ -270,7 +270,9 @@ static bool main_frame(void* user_data) {
 
 	skr_renderer_frame_begin();
 
+	skr_gpu_scope_begin("Update");
 	app_update(s->app, delta_time);
+	skr_gpu_scope_end();
 	app_render_imgui(s->app, NULL, s->surface.size.x, s->surface.size.y);
 
 	// Finalize ImGui rendering to get draw data

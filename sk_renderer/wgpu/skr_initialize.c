@@ -250,6 +250,7 @@ void skr_shutdown(void) {
 bool skr_is_capable(skr_capability_ capability) {
 	switch (capability) {
 		case skr_capability_presentation: return true;
+		case skr_capability_gpu_timing:   return _skr_wgpu.feat_timestamp;
 		// Vulkan-specific interop concepts, never available here
 		default:                          return false;
 	}

@@ -144,6 +144,15 @@ WGPUBuffer _skr_bump_uniform_write(const void* data, uint32_t size, uint32_t* ou
 
 #define _SKR_TIMER_MAX_PAIRS 64
 #define _SKR_TIMER_RING      4
+#define _SKR_GPU_SCOPES      32
+#define _SKR_GPU_SCOPE_DEPTH 8
+
+// A scope covers the timed passes whose pairs fall in [pair_begin, pair_end)
+typedef struct _skr_scope_rec_t {
+	skr_gpu_scope_t scope;
+	uint32_t        pair_begin;
+	uint32_t        pair_end;
+} _skr_scope_rec_t;
 
 typedef struct _skr_timer_frame_t {
 	WGPUBuffer        readback;
@@ -152,6 +161,8 @@ typedef struct _skr_timer_frame_t {
 	volatile bool     map_done;
 	WGPUMapAsyncStatus map_status;
 	skr_frame_timing_t timing;      // the frame these stamps belong to, published when they land
+	_skr_scope_rec_t  scopes[_SKR_GPU_SCOPES];
+	uint32_t          scope_count;
 } _skr_timer_frame_t;
 
 static WGPUQuerySet       _timer_set;
@@ -169,6 +180,14 @@ static skr_frame_timing_t _last_frame;    // Most recently completed frame, for 
 static bool               _last_frame_valid;
 static const skr_surface_t* _last_frame_surface;  // Whose present joins the frame that just ended; cleared on surface destroy
 static _skr_timer_frame_t*  _frame_timer;         // That frame's timer entry, NULL when it had none and was published at once
+static _skr_scope_rec_t     _scopes[_SKR_GPU_SCOPES];  // this frame's
+static uint32_t             _scope_count;
+static int32_t              _scope_open[_SKR_GPU_SCOPE_DEPTH];  // -1 for one that wasn't recorded
+static uint32_t             _scope_open_count;
+static uint32_t             _scope_overflow;
+static bool                 _scope_warned;
+static skr_gpu_scope_t      _scope_results[_SKR_GPU_SCOPES];  // the frame _last_frame reports
+static uint32_t             _scope_result_count;
 
 uint64_t _skr_time_now_ns(void) {
 	struct timespec ts;
@@ -215,6 +234,11 @@ static void _skr_on_timer_map(WGPUMapAsyncStatus status, WGPUStringView message,
 	frame->map_done   = true;
 }
 
+static void _skr_scopes_publish(const _skr_scope_rec_t* scopes, uint32_t count) {
+	for (uint32_t s = 0; s < count; s++) _scope_results[s] = scopes[s].scope;
+	_scope_result_count = count;
+}
+
 // Harvest finished readbacks (frame_begin), sum each pass's duration, and
 // publish the frame they belong to. Oldest first, so when several land at
 // once the newest is the one left published.
@@ -230,11 +254,17 @@ static void _skr_timer_harvest(void) {
 					if (stamps[p * 2 + 1] > stamps[p * 2]) total_ns += stamps[p * 2 + 1] - stamps[p * 2];
 				frame->timing.gpu_time_ns = total_ns;
 				_gpu_time_us              = total_ns / 1000;
+				for (uint32_t s = 0; s < frame->scope_count; s++) {
+					_skr_scope_rec_t* rec = &frame->scopes[s];
+					for (uint32_t p = rec->pair_begin; p < rec->pair_end && p < frame->pair_count; p++)
+						if (stamps[p * 2 + 1] > stamps[p * 2]) rec->scope.gpu_ns += stamps[p * 2 + 1] - stamps[p * 2];
+				}
 			}
 			wgpuBufferUnmap(frame->readback);
 		}
 		_last_frame       = frame->timing;
 		_last_frame_valid = true;
+		_skr_scopes_publish(frame->scopes, frame->scope_count);
 		frame->pending  = false;
 		frame->map_done = false;
 	}
@@ -277,6 +307,43 @@ static _skr_timer_frame_t* _skr_timer_flush(void) {
 	return frame;
 }
 
+static void _skr_scope_warn(const char* problem) {
+	if (_scope_warned) return;
+	_scope_warned = true;
+	skr_log(skr_log_warning, "skr_gpu_scope: %s", problem);
+}
+
+void skr_gpu_scope_begin(const char* name) {
+	if (!_cpu_in_frame)                          { _skr_scope_warn("called outside a frame, ignored"); return; }
+	if (_scope_open_count >= _SKR_GPU_SCOPE_DEPTH) { _scope_overflow++; _skr_scope_warn("nested more than 8 deep, ignored"); return; }
+
+	// A scope that can't be timed still opens, so its end stays matched
+	int32_t recorded = -1;
+	if      (_pass.active)                   _skr_scope_warn("began inside a render pass, ignored");
+	else if (_scope_count >= _SKR_GPU_SCOPES) _skr_scope_warn("more than 32 scopes this frame, ignored");
+	else {
+		recorded = (int32_t)_scope_count++;
+		_skr_scope_rec_t* rec = &_scopes[recorded];
+		*rec = (_skr_scope_rec_t){ .scope = { .depth = _scope_open_count }, .pair_begin = _timer_pair_next, .pair_end = _timer_pair_next };
+		snprintf(rec->scope.name, sizeof(rec->scope.name), "%s", name);
+	}
+	_scope_open[_scope_open_count++] = recorded;
+}
+
+void skr_gpu_scope_end(void) {
+	if (!_cpu_in_frame)          { _skr_scope_warn("called outside a frame, ignored"); return; }
+	if (_scope_overflow   >  0) { _scope_overflow--; return; }
+	if (_scope_open_count == 0) { _skr_scope_warn("end without a begin"); return; }
+	int32_t recorded = _scope_open[--_scope_open_count];
+	if (recorded >= 0) _scopes[recorded].pair_end = _timer_pair_next;
+}
+
+uint32_t skr_renderer_get_gpu_scopes(skr_gpu_scope_t* out_scopes, uint32_t max_count) {
+	uint32_t count = _scope_result_count < max_count ? _scope_result_count : max_count;
+	memcpy(out_scopes, _scope_results, count * sizeof(skr_gpu_scope_t));
+	return count;
+}
+
 void skr_renderer_frame_begin(void) {
 	wgpuInstanceProcessEvents(_skr_wgpu.instance);
 	skr_cmd_begin(); // the frame is a scope, as on Vulkan, so skr_cmd_is_active holds inside it
@@ -288,6 +355,9 @@ void skr_renderer_frame_begin(void) {
 	_skr_pipeline_registry_drain();
 	_skr_transient_tick();
 	_skr_timer_harvest();
+	_scope_count      = 0;
+	_scope_open_count = 0;
+	_scope_overflow   = 0;
 	_cpu_frame_start_ns = _skr_time_now_ns();
 	_cpu_wait_ns        = 0;
 	_cpu_in_frame       = true;
@@ -311,10 +381,21 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 		.cpu_end_ns   = _skr_time_now_ns(),
 		.cpu_wait_ns  = _cpu_wait_ns,
 	};
+	// Scopes left open end with the frame
+	while (_scope_open_count > 0) {
+		int32_t recorded = _scope_open[--_scope_open_count];
+		if (recorded >= 0) _scopes[recorded].pair_end = _timer_pair_next;
+	}
 	_frame_timer        = _skr_timer_flush();
 	_last_frame_surface = count > 0 ? opt_surfaces[0] : NULL;
-	if (_frame_timer) _frame_timer->timing = timing;
-	else            { _last_frame = timing; _last_frame_valid = true; }
+	if (_frame_timer) {
+		_frame_timer->timing      = timing;
+		_frame_timer->scope_count = _scope_count;
+		memcpy(_frame_timer->scopes, _scopes, _scope_count * sizeof(_skr_scope_rec_t));
+	} else {
+		_last_frame = timing; _last_frame_valid = true;
+		_skr_scopes_publish(_scopes, _scope_count);
+	}
 
 	// Busy time, not wall time: blocking waits are the caller's frame budget
 	uint64_t total_ns = _skr_time_now_ns() - _cpu_frame_start_ns;

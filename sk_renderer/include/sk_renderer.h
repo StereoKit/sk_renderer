@@ -369,6 +369,7 @@ typedef enum skr_capability_ {
 	skr_capability_external_dma, // DMA-BUF via VK_EXT_external_memory_dma_buf
 	skr_capability_vk_video,     // Vulkan video decode (VK_KHR_video_decode_queue)
 	skr_capability_presentation, // Window-system presentation (VK_KHR_surface + VK_KHR_swapchain). False on headless ICDs.
+	skr_capability_gpu_timing,   // GPU timestamps, so frame GPU time and skr_gpu_scope_begin results are real rather than zero
 	skr_capability_max           // Must be last - array size
 } skr_capability_;
 
@@ -424,6 +425,13 @@ typedef struct skr_present_info_t {
 
 // Timing of the most recently completed renderer frame, on the
 // skr_time_now_ns clock.
+// One skr_gpu_scope_begin/end pair from a completed frame
+typedef struct skr_gpu_scope_t {
+	char     name[32]; // copied at begin, so it can be a temporary string
+	uint64_t gpu_ns;   // Vulkan: the span between the two timestamps. WebGPU: the passes inside, summed, which Dawn rounds to about 65 us each
+	uint32_t depth;    // nesting level, 0 = outermost
+} skr_gpu_scope_t;
+
 typedef struct skr_frame_timing_t {
 	uint64_t cpu_begin_ns; // skr_renderer_frame_begin
 	uint64_t cpu_end_ns;   // skr_renderer_frame_end, after submit
@@ -936,6 +944,9 @@ SKR_API void              skr_renderer_draw_mesh_immediate (skr_mesh_t* mesh, sk
 SKR_API uint64_t          skr_renderer_get_gpu_time_us     (void);
 SKR_API uint64_t          skr_renderer_get_cpu_time_us     (void);
 SKR_API bool              skr_renderer_get_frame_timing    (skr_frame_timing_t* out_timing);  // Most recently completed frame; false until one has
+SKR_API void              skr_gpu_scope_begin              (const char* name);  // Times the GPU work recorded until the matching end. Frame thread, inside a frame and outside render passes. Scopes nest, up to 32 per frame
+SKR_API void              skr_gpu_scope_end                (void);
+SKR_API uint32_t          skr_renderer_get_gpu_scopes      (skr_gpu_scope_t* out_scopes, uint32_t max_count);  // The frame skr_renderer_get_frame_timing reports, in begin order; returns the count written
 SKR_API uint64_t          skr_time_now_ns                  (void);  // The clock every timestamp in skr_frame_timing_t and skr_present_info_t is on
 SKR_API void              skr_mem_get_stats                (skr_mem_stats_t* out_stats);
 

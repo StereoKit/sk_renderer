@@ -1188,6 +1188,7 @@ bool skr_init(skr_settings_t settings) {
 	for (uint32_t i = 0; i < queue_family_count; i++) {
 		if (queue_families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
 			_skr_vk.graphics_queue_family = i;
+			_skr_vk.has_timestamps        = queue_families[i].timestampValidBits > 0;
 			_skr_vk.present_queue_family  = i; // Assume same for now
 			break;
 		}
@@ -1660,7 +1661,7 @@ bool skr_init(skr_settings_t settings) {
 	vr = vkCreateQueryPool(_skr_vk.device, &(VkQueryPoolCreateInfo){
 		.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 		.queryType  = VK_QUERY_TYPE_TIMESTAMP,
-		.queryCount = _SKR_FRAME_QUERIES * SKR_MAX_FRAMES_IN_FLIGHT,
+		.queryCount = _SKR_FLIGHT_QUERIES * SKR_MAX_FRAMES_IN_FLIGHT,
 	}, NULL, &_skr_vk.timestamp_pool);
 	SKR_VK_CHECK_RET(vr, "vkCreateQueryPool", false);
 
@@ -1697,6 +1698,7 @@ bool skr_init(skr_settings_t settings) {
 	_skr_vk.capabilities[skr_capability_external_dma] = _skr_vk.has_external_memory_dma_buf && _skr_vk.has_drm_format_modifier && has_image_format_list;
 	_skr_vk.capabilities[skr_capability_vk_video    ] = _skr_vk.has_video_decode && _skr_vk.has_ycbcr_conversion;
 	_skr_vk.capabilities[skr_capability_presentation] = has_surface && has_swapchain;
+	_skr_vk.capabilities[skr_capability_gpu_timing]   = _skr_vk.has_timestamps;
 
 	// Build the shader-support mask: one bit per sksc_feature_bit_ that this
 	// device actually enabled above, so skr_shader_check_support can reject a
