@@ -218,6 +218,7 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 	_skr_scratch_pool_tick();    // Evict scratch mipgen textures idle for N frames
 	_skr_transient_pool_tick();  // Evict transient postfx attachments idle for N frames
 	_skr_mem_tick(_skr_vk.frame);
+	_skr_staging_tick(_skr_vk.frame);
 
 	_skr_vk.in_frame = false;
 	_skr_vk.frame++;

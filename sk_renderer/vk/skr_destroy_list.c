@@ -46,6 +46,7 @@ static void _skr_destroy_item(skr_destroy_item_t item, _skr_desc_cache_t* opt_re
 			_skr_mem_free(mem);
 		} break;
 		case skr_destroy_type_buffer_slot: _skr_buffer_slot_retired((_skr_buffer_slot_t*)(uintptr_t)item.handle); break;
+		case skr_destroy_type_staging_park: _skr_staging_park((int32_t)item.handle); break;
 	}
 }
 
@@ -215,6 +216,9 @@ void _skr_destroy_shared_mem (_skr_mem_t mem) { if (mem.block != 0) _skr_destroy
 
 void _skr_destroy_shared_buffer_slot(_skr_buffer_slot_t* slot) {
 	_skr_destroy_shared_item((skr_destroy_item_t){ .type = skr_destroy_type_buffer_slot, .handle = (uint64_t)(uintptr_t)slot });
+}
+void _skr_destroy_shared_staging_park(int32_t slot) {
+	_skr_destroy_shared_item((skr_destroy_item_t){ .type = skr_destroy_type_staging_park, .handle = (uint64_t)slot });
 }
 void _skr_destroy_private_mem(_skr_mem_t mem) { if (mem.block != 0) _skr_destroy_private_item(_skr_destroy_mem_item(mem)); }
 

@@ -1844,6 +1844,7 @@ void skr_shutdown(void) {
 	// Nothing should defer after the command system is down
 	uint32_t late = _skr_destroy_drain();
 	if (late > 0) skr_log(skr_log_critical, "%u objects were deferred after command shutdown", late);
+	_skr_staging_shutdown();
 	_skr_mem_shutdown();
 
 	// The messenger outlives the device so leaked-object reports still arrive

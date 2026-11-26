@@ -29,27 +29,6 @@
 // Helper functions
 ///////////////////////////////////////////////////////////////////////////////
 
-// Upload source for one copy
-typedef struct {
-	VkBuffer   buffer;
-	_skr_mem_t mem;
-	void*      mapped;
-} _skr_staging_t;
-
-static skr_err_ _skr_staging_create(VkDeviceSize size, _skr_staging_t* out_staging) {
-	return _skr_buffer_create_vk(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, _skr_mem_usage_staging, skr_mem_category_staging,
-		&out_staging->buffer, &out_staging->mem, &out_staging->mapped);
-}
-
-static void _skr_staging_retire(_skr_staging_t staging) {
-	_skr_buffer_destroy_vk(staging.buffer, staging.mem);
-}
-
-static void _skr_staging_free_now(_skr_staging_t staging) {
-	vkDestroyBuffer(_skr_vk.device, staging.buffer, NULL);
-	_skr_mem_free(staging.mem);
-}
-
 // Create VkSamplerYcbcrConversion + immutable sampler for YUV textures.
 // For AHB opaque formats, pass format=VK_FORMAT_UNDEFINED + pNext with VkExternalFormatANDROID.
 // For explicit YUV (NV12, P010, etc.), pass the VkFormat directly with opt_pnext=NULL.

@@ -122,6 +122,7 @@ typedef enum {
 	skr_destroy_type_desc_set,         // handle = set, aux = pool index in the owning thread's cache; private only
 	skr_destroy_type_mem,              // handle = _skr_mem_t
 	skr_destroy_type_buffer_slot,      // handle = a dynamic buffer's rename slot, which this frees for reuse
+	skr_destroy_type_staging_park,     // handle = staging cache slot, which this makes reusable
 } skr_destroy_type_;
 
 typedef struct {
@@ -523,6 +524,23 @@ bool                  _skr_mem_has_lazy                     (void);
 uint32_t              _skr_mem_find_type                    (uint32_t type_bits, _skr_mem_usage_ usage); // For imports, which allocate their own; UINT32_MAX when none fits
 skr_err_              _skr_buffer_create_vk                 (VkDeviceSize size, VkBufferUsageFlags usage, _skr_mem_usage_ mem_usage, skr_mem_category_ category, VkBuffer* out_buffer, _skr_mem_t* out_mem, void** opt_out_mapped);
 void                  _skr_buffer_destroy_vk                (VkBuffer buffer, _skr_mem_t mem); // Shared destroy, once no submission reads it
+
+// Upload source for one copy. Large ones come from and return to a small
+// cache, since a fresh allocation's first write pays for the kernel zeroing it.
+typedef struct {
+	VkBuffer     buffer;
+	_skr_mem_t   mem;
+	void*        mapped;
+	VkDeviceSize size;
+	int32_t      slot; // staging cache slot, -1 for none
+} _skr_staging_t;
+skr_err_              _skr_staging_create                   (VkDeviceSize size, _skr_staging_t* out_staging);
+void                  _skr_staging_retire                   (_skr_staging_t staging); // parks or frees it once no submission reads it
+void                  _skr_staging_free_now                 (_skr_staging_t staging); // never submitted
+void                  _skr_staging_park                     (int32_t slot);
+void                  _skr_staging_tick                     (uint32_t frame);
+void                  _skr_staging_shutdown                 (void);
+void                  _skr_destroy_shared_staging_park      (int32_t slot);
 VkBufferMemoryBarrier _skr_readback_host_barrier            (VkBuffer staging, VkDeviceSize size); // dst stage HOST
 
 // Render list sorting

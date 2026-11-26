@@ -43,6 +43,138 @@ void _skr_buffer_destroy_vk(VkBuffer buffer, _skr_mem_t mem) {
 	_skr_destroy_batch_end();
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// Staging cache, see _skr_staging_t. Smaller staging suballocates from
+// pooled blocks, which already stay warm.
+
+#define _SKR_STAGING_CACHE_MIN    (512u << 10) // matches the allocator's dedicated threshold for staging
+#define _SKR_STAGING_CACHE_BYTES  (64u  << 20)
+#define _SKR_STAGING_CACHE_SLOTS  8
+#define _SKR_STAGING_CACHE_FRAMES 120 // idle longer than this and it goes back to the driver
+
+enum { _skr_staging_free, _skr_staging_parked, _skr_staging_busy };
+
+typedef struct {
+	_skr_atomic(uint32_t) state;
+	VkBuffer              buffer;
+	_skr_mem_t            mem;
+	void*                 mapped;
+	VkDeviceSize          size;
+	_skr_atomic(uint32_t) parked_frame; // frame + 1, stamped by the tick; 0 = not seen parked yet
+} _skr_staging_slot_t;
+
+static _skr_staging_slot_t   _skr_staging_slots[_SKR_STAGING_CACHE_SLOTS];
+static _skr_atomic(uint64_t) _skr_staging_bytes; // held by slots in any state
+
+// Quarter steps between powers of two, so similar sizes share buffers for at most 25% waste
+static VkDeviceSize _skr_staging_round(VkDeviceSize size) {
+	VkDeviceSize pow2 = 1;
+	while (pow2 * 2 <= size) pow2 <<= 1;
+	VkDeviceSize step = pow2 / 4 > 0 ? pow2 / 4 : 1;
+	return (size + step - 1) / step * step;
+}
+
+// The smallest parked buffer that holds size without doubling it
+static int32_t _skr_staging_take(VkDeviceSize size) {
+	for (int32_t attempt = 0; attempt < 2; attempt++) {
+		int32_t best = -1;
+		for (int32_t i = 0; i < _SKR_STAGING_CACHE_SLOTS; i++) {
+			const _skr_staging_slot_t* slot = &_skr_staging_slots[i];
+			if (_skr_load_u32_acquire(&slot->state) != _skr_staging_parked)    continue;
+			if (slot->size < size || slot->size > size * 2)                    continue;
+			if (best < 0 || slot->size < _skr_staging_slots[best].size) best = i;
+		}
+		if (best < 0) return -1;
+		_skr_staging_slot_t* slot = &_skr_staging_slots[best];
+		if (!_skr_cas_acq_rel_u32(&slot->state, _skr_staging_parked, _skr_staging_busy)) continue;
+		// It may have been released and refilled since the scan
+		if (slot->size >= size && slot->size <= size * 2) return best;
+		_skr_store_u32_release(&slot->state, _skr_staging_parked);
+	}
+	return -1;
+}
+
+skr_err_ _skr_staging_create(VkDeviceSize size, _skr_staging_t* out_staging) {
+	*out_staging = (_skr_staging_t){ .slot = -1 };
+	if (size >= _SKR_STAGING_CACHE_MIN) {
+		int32_t taken = _skr_staging_take(size);
+		if (taken >= 0) {
+			const _skr_staging_slot_t* slot = &_skr_staging_slots[taken];
+			*out_staging = (_skr_staging_t){ slot->buffer, slot->mem, slot->mapped, slot->size, taken };
+			return skr_err_success;
+		}
+		size = _skr_staging_round(size);
+	}
+	out_staging->size = size;
+	return _skr_buffer_create_vk(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, _skr_mem_usage_staging, skr_mem_category_staging,
+		&out_staging->buffer, &out_staging->mem, &out_staging->mapped);
+}
+
+// Gives a fresh buffer a slot to park in, if one is free and the cache has room
+static int32_t _skr_staging_adopt(_skr_staging_t staging) {
+	if (staging.size < _SKR_STAGING_CACHE_MIN) return -1;
+	for (int32_t i = 0; i < _SKR_STAGING_CACHE_SLOTS; i++) {
+		_skr_staging_slot_t* slot = &_skr_staging_slots[i];
+		if (!_skr_cas_acq_rel_u32(&slot->state, _skr_staging_free, _skr_staging_busy)) continue;
+		if (_skr_add_u64(&_skr_staging_bytes, staging.size) + staging.size > _SKR_STAGING_CACHE_BYTES) {
+			_skr_add_u64(&_skr_staging_bytes, (uint64_t)0 - staging.size);
+			_skr_store_u32_release(&slot->state, _skr_staging_free);
+			return -1;
+		}
+		slot->buffer = staging.buffer;
+		slot->mem    = staging.mem;
+		slot->mapped = staging.mapped;
+		slot->size   = staging.size;
+		return i;
+	}
+	return -1;
+}
+
+void _skr_staging_retire(_skr_staging_t staging) {
+	int32_t slot = staging.slot >= 0 ? staging.slot : _skr_staging_adopt(staging);
+	if (slot >= 0) _skr_destroy_shared_staging_park(slot);
+	else           _skr_buffer_destroy_vk(staging.buffer, staging.mem);
+}
+
+void _skr_staging_free_now(_skr_staging_t staging) {
+	if (staging.slot >= 0) { _skr_staging_park(staging.slot); return; }
+	vkDestroyBuffer(_skr_vk.device, staging.buffer, NULL);
+	_skr_mem_free(staging.mem);
+}
+
+// Runs once no submission reads the slot's buffer, on whichever thread retires it
+void _skr_staging_park(int32_t slot) {
+	_skr_store_u32(&_skr_staging_slots[slot].parked_frame, 0);
+	_skr_store_u32_release(&_skr_staging_slots[slot].state, _skr_staging_parked);
+}
+
+static void _skr_staging_release(_skr_staging_slot_t* ref_slot) {
+	vkDestroyBuffer(_skr_vk.device, ref_slot->buffer, NULL);
+	_skr_mem_free(ref_slot->mem);
+	_skr_add_u64(&_skr_staging_bytes, (uint64_t)0 - ref_slot->size);
+	ref_slot->buffer = VK_NULL_HANDLE;
+	ref_slot->size   = 0;
+	_skr_store_u32_release(&ref_slot->state, _skr_staging_free);
+}
+
+void _skr_staging_tick(uint32_t frame) {
+	for (int32_t i = 0; i < _SKR_STAGING_CACHE_SLOTS; i++) {
+		_skr_staging_slot_t* slot = &_skr_staging_slots[i];
+		if (_skr_load_u32_acquire(&slot->state) != _skr_staging_parked) continue;
+		uint32_t parked = _skr_load_u32(&slot->parked_frame);
+		if (parked == 0)                                   { _skr_store_u32(&slot->parked_frame, frame + 1); continue; }
+		if (frame + 1 - parked <= _SKR_STAGING_CACHE_FRAMES) continue;
+		if (_skr_cas_acq_rel_u32(&slot->state, _skr_staging_parked, _skr_staging_busy))
+			_skr_staging_release(slot);
+	}
+}
+
+// After the device is idle and every destroy list has run
+void _skr_staging_shutdown(void) {
+	for (int32_t i = 0; i < _SKR_STAGING_CACHE_SLOTS; i++)
+		if (_skr_staging_slots[i].buffer != VK_NULL_HANDLE) _skr_staging_release(&_skr_staging_slots[i]);
+}
+
 // Creation and rename slots share this, so a slot always matches the buffer it renames
 static VkBufferUsageFlags _skr_buffer_usage(skr_buffer_type_ type, skr_use_ use, bool initial_data) {
 	VkBufferUsageFlags usage = _skr_to_vk_buffer_usage(type);
@@ -85,24 +217,21 @@ static skr_err_ _skr_buffer_create(const void* opt_data, uint32_t size, skr_buff
 		return skr_err_success;
 	}
 
-	VkBuffer   staging_buffer = VK_NULL_HANDLE;
-	_skr_mem_t staging_mem    = {0};
+	_skr_staging_t staging = { .slot = -1 };
 	if (opt_data) {
-		void* staging_mapped;
-		err = _skr_buffer_create_vk(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, _skr_mem_usage_staging, skr_mem_category_staging,
-			&staging_buffer, &staging_mem, &staging_mapped);
+		err = _skr_staging_create(size, &staging);
 		if (err != skr_err_success) {
 			vkDestroyBuffer(_skr_vk.device, out_buffer->buffer, NULL);
 			_skr_mem_free(out_buffer->mem);
 			*out_buffer = (skr_buffer_t){0};
 			return err;
 		}
-		memcpy(staging_mapped, opt_data, size);
+		memcpy(staging.mapped, opt_data, size);
 	}
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
-	if (opt_data) vkCmdCopyBuffer(ctx.cmd, staging_buffer, out_buffer->buffer, 1, &(VkBufferCopy){ .size = out_buffer->size });
+	if (opt_data) vkCmdCopyBuffer(ctx.cmd, staging.buffer, out_buffer->buffer, 1, &(VkBufferCopy){ .size = out_buffer->size });
 	else          vkCmdFillBuffer(ctx.cmd, out_buffer->buffer, 0, VK_WHOLE_SIZE, 0);
 
 	// The copy carries no implicit dependency with later reads. Those reads
@@ -151,7 +280,7 @@ static skr_err_ _skr_buffer_create(const void* opt_data, uint32_t size, skr_buff
 	};
 	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage, 0, 0, NULL, 1, &buffer_barrier, 0, NULL);
 
-	if (opt_data) _skr_buffer_destroy_vk(staging_buffer, staging_mem);
+	if (opt_data) _skr_staging_retire(staging);
 	_skr_cmd_release(ctx.cmd);
 	return skr_err_success;
 }

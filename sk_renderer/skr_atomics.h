@@ -32,6 +32,7 @@
 	#define _skr_store_u64(p, v)           (*(p) = (v))
 	#define _skr_load_u64(p)               (*(p))
 	#define _skr_cas_u64(p, expected, desired) (*(p) == (expected) ? (*(p) = (desired), true) : false)
+	#define _skr_cas_acq_rel_u32(p, expected, desired) (*(p) == (expected) ? (*(p) = (desired), true) : false)
 	#define _skr_load_ptr(p)               (*(p))
 	#define _skr_exchange_ptr(p, v)        _skr_st_exchange_ptr((void**)(p), (void*)(v))
 	#define _skr_cas_ptr(p, expected, desired) (*(p) == (expected) ? (*(p) = (desired), true) : false)
@@ -64,6 +65,7 @@
 	#define _skr_store_u64(p, v)           _InterlockedExchange64((volatile __int64*)(p), (__int64)(v))
 	#define _skr_load_u64(p)               (*(p))
 	#define _skr_cas_u64(p, expected, desired) (_InterlockedCompareExchange64((volatile __int64*)(p), (__int64)(desired), (__int64)(expected)) == (__int64)(expected))
+	#define _skr_cas_acq_rel_u32(p, expected, desired) (_InterlockedCompareExchange((volatile long*)(p), (long)(desired), (long)(expected)) == (long)(expected))
 	#define _skr_load_ptr(p)               (*(p))
 	#define _skr_exchange_ptr(p, v)        _InterlockedExchangePointer((void* volatile*)(p), (void*)(v))
 	#define _skr_cas_ptr(p, expected, desired) (_InterlockedCompareExchangePointer((void* volatile*)(p), (void*)(desired), (void*)(expected)) == (void*)(expected))
@@ -85,6 +87,7 @@
 	#define _skr_store_u64(p, v)           __atomic_store_n   ((p), (v), __ATOMIC_RELAXED)
 	#define _skr_load_u64(p)               __atomic_load_n    ((p),      __ATOMIC_RELAXED)
 	#define _skr_cas_u64(p, expected, desired) __atomic_compare_exchange_n((p), &(expected), (desired), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)
+	static inline bool _skr_cas_acq_rel_u32(uint32_t* p, uint32_t expected, uint32_t desired) { return __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); }
 	#define _skr_load_ptr(p)               __atomic_load_n    ((p),      __ATOMIC_RELAXED)
 	#define _skr_exchange_ptr(p, v)        __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
 	#define _skr_cas_ptr(p, expected, desired) __atomic_compare_exchange_n((p), &(expected), (desired), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) // MSVC's doesn't write expected back, so callers reload it
