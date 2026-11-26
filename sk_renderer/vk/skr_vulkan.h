@@ -341,7 +341,15 @@ typedef enum skr_item_flag_ {
 	skr_item_flag_vb_count_shift = 2,      // Vertex buffer count (0-2) in bits 2-3
 	skr_item_flag_vb_count_mask  = 3 << 2,
 	skr_item_flag_instance_buffer= 1 << 4, // Shader declares an instance structured buffer
+	skr_item_flag_indirect       = 1 << 5, // Arguments come from a GPU buffer; vert_count indexes the list's indirect table
 } skr_item_flag_;
+
+// One skr_render_list_add_indirect call's arguments
+typedef struct skr_render_indirect_t {
+	VkBuffer buffer;
+	uint32_t offset;
+	uint32_t draw_count;
+} skr_render_indirect_t;
 
 // Render item with inlined mesh/material data - mesh/material can be destroyed after add.
 // Fields are packed by size to minimize padding (80 bytes).
@@ -385,6 +393,9 @@ typedef struct skr_render_list_t {
 	uint8_t*           material_data;
 	uint32_t           material_data_used;
 	uint32_t           material_data_capacity;
+	skr_render_indirect_t* indirect;
+	uint32_t           indirect_count;
+	uint32_t           indirect_capacity;
 	bool               needs_sort;              // Dirty flag for sorting
 
 	// Radix sort scratch (persistent, grown as needed)

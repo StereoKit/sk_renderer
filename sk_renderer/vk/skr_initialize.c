@@ -1160,6 +1160,7 @@ bool skr_init(skr_settings_t settings) {
 
 	// Store device limits
 	_skr_vk.timestamp_period      = device_props.limits.timestampPeriod;
+	_skr_vk.max_draw_indirect     = device_props.limits.maxDrawIndirectCount;
 	_skr_vk.min_ubo_offset_align  = (uint32_t)device_props.limits.minUniformBufferOffsetAlignment;
 	_skr_vk.min_ssbo_offset_align = (uint32_t)device_props.limits.minStorageBufferOffsetAlignment;
 
@@ -1505,8 +1506,11 @@ bool skr_init(skr_settings_t settings) {
 	                                  && available_features.shaderStorageImageReadWithoutFormat;
 
 	// Enable features we need (only if available)
+	_skr_vk.has_multi_draw_indirect = available_features.multiDrawIndirect;
 	VkPhysicalDeviceFeatures device_features = {
 		.samplerAnisotropy              = available_features.samplerAnisotropy,
+		.multiDrawIndirect              = available_features.multiDrawIndirect,
+		.drawIndirectFirstInstance      = available_features.drawIndirectFirstInstance,
 		.sampleRateShading              = VK_FALSE, // Not using sample shading yet
 		.fillModeNonSolid               = available_features.fillModeNonSolid,
 		.depthClamp                     = available_features.depthClamp,

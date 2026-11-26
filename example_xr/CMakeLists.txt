@@ -131,6 +131,7 @@ target_sources(sk_renderer_xr_test PRIVATE
 	${EXAMPLE_DIR}/scene_stars.c
 	${EXAMPLE_DIR}/scene_yuv_test.c
 	${EXAMPLE_DIR}/scene_gi.c
+	${EXAMPLE_DIR}/scene_indirect.c
 
 	# cimgui (needed by scenes that have render_ui methods)
 	${cimgui_SOURCE_DIR}/imgui/imgui.cpp
@@ -233,6 +234,11 @@ endif()
 skshaderc_compile_assets(sk_renderer_xr_test ${CMAKE_CURRENT_BINARY_DIR}/generated/shaders "${SKR_XR_SHADER_ARGS}" _
 	../example/assets/shaders/test.hlsl
 	../example/assets/shaders/compute_test.hlsl
+	../example/assets/shaders/indirect_animate.hlsl
+	../example/assets/shaders/indirect_cull.hlsl
+	../example/assets/shaders/indirect_draw.hlsl
+	../example/assets/shaders/indirect_prepare.hlsl
+	../example/assets/shaders/indirect_reset.hlsl
 	../example/assets/shaders/cubemap_mipgen.hlsl
 	../example/assets/shaders/cubemap_reflection.hlsl
 	../example/assets/shaders/cubemap_skybox.hlsl

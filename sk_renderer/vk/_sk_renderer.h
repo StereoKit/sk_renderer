@@ -431,6 +431,8 @@ typedef struct {
 	uint32_t                 scope_result_count;
 	bool                     scope_warned;
 	bool                     has_timestamps;
+	bool                     has_multi_draw_indirect;
+	uint32_t                 max_draw_indirect;  // draws one indirect call may read
 
 	// CPU timing (wall-clock time for frame work, excluding vsync)
 	uint64_t                 cpu_frame_start_ns  [SKR_MAX_FRAMES_IN_FLIGHT];

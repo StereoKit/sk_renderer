@@ -803,7 +803,8 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 		while (i + batch_count < list->count) {
 			const skr_render_item_t* next = &list->items[i + batch_count];
 			// Can only batch if mesh, material, AND draw parameters all match
-			if (memcmp(next->vertex_buffers, item->vertex_buffers, sizeof(item->vertex_buffers)) != 0 ||
+			if (((next->flags | item->flags) & skr_item_flag_indirect) ||
+			    memcmp(next->vertex_buffers, item->vertex_buffers, sizeof(item->vertex_buffers)) != 0 ||
 			    next->index_buffer           != item->index_buffer           ||
 			    next->pipeline_material_idx  != item->pipeline_material_idx  ||
 			    next->bind_start             != item->bind_start             ||
@@ -840,6 +841,26 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 			uint32_t vb_count = (item->flags & skr_item_flag_vb_count_mask) >> skr_item_flag_vb_count_shift;
 			_skr_bind_vertex_buffers(cmd, item->vertex_buffers, vb_count);
 			memcpy(bound_vertex_buffers, item->vertex_buffers, sizeof(bound_vertex_buffers));
+		}
+
+		if (item->flags & skr_item_flag_indirect) {
+			const skr_render_indirect_t* indirect = &list->indirect[item->vert_count];
+			bool     indexed = item->index_buffer != VK_NULL_HANDLE;
+			uint32_t stride  = indexed ? sizeof(skr_draw_indexed_args_t) : sizeof(skr_draw_args_t);
+			if (indexed && item->index_buffer != bound_index_buffer) {
+				vkCmdBindIndexBuffer(cmd, item->index_buffer, 0, (item->flags & skr_item_flag_index_32bit) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+				bound_index_buffer = item->index_buffer;
+			}
+			// Without multiDrawIndirect a call reads one draw, so step through them
+			uint32_t per_call = _skr_vk.has_multi_draw_indirect && _skr_vk.max_draw_indirect > 1 ? _skr_vk.max_draw_indirect : 1;
+			for (uint32_t d = 0; d < indirect->draw_count; d += per_call) {
+				uint32_t     count  = indirect->draw_count - d < per_call ? indirect->draw_count - d : per_call;
+				VkDeviceSize offset = indirect->offset + (VkDeviceSize)d * stride;
+				if (indexed) vkCmdDrawIndexedIndirect(cmd, indirect->buffer, offset, count, stride);
+				else         vkCmdDrawIndirect       (cmd, indirect->buffer, offset, count, stride);
+			}
+			i += batch_count;
+			continue;
 		}
 
 		// SV_InstanceID counts from firstInstance, which locates this batch's

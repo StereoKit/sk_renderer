@@ -425,6 +425,24 @@ typedef struct skr_present_info_t {
 
 // Timing of the most recently completed renderer frame, on the
 // skr_time_now_ns clock.
+// Arguments of one indirect draw, as a GPU buffer holds them for
+// skr_render_list_add_indirect. first_instance must stay 0 on devices without
+// drawIndirectFirstInstance.
+typedef struct skr_draw_indexed_args_t {
+	uint32_t index_count;
+	uint32_t instance_count;
+	uint32_t first_index;
+	int32_t  vertex_offset;
+	uint32_t first_instance;
+} skr_draw_indexed_args_t;
+
+typedef struct skr_draw_args_t {
+	uint32_t vertex_count;
+	uint32_t instance_count;
+	uint32_t first_vertex;
+	uint32_t first_instance;
+} skr_draw_args_t;
+
 // One skr_gpu_scope_begin/end pair from a completed frame
 typedef struct skr_gpu_scope_t {
 	char     name[32]; // copied at begin, so it can be a temporary string
@@ -923,6 +941,7 @@ SKR_API void              skr_render_list_destroy          (skr_render_list_t* r
 SKR_API void              skr_render_list_clear            (skr_render_list_t* ref_list);
 SKR_API void              skr_render_list_add              (skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, const void* opt_instance_data, uint32_t single_instance_data_size, uint32_t instance_count);
 SKR_API void              skr_render_list_add_indexed      (skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, int32_t first_index, int32_t index_count, int32_t vertex_offset, const void* opt_instance_data, uint32_t single_instance_data_size, uint32_t instance_count);
+SKR_API void              skr_render_list_add_indirect     (skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, const skr_buffer_t* args, uint32_t args_offset, uint32_t draw_count);  // Draws whose counts the GPU writes: draw_count back-to-back skr_draw_indexed_args_t for an indexed mesh, else skr_draw_args_t, in a storage buffer. Instances come from the shader's own buffers, not the list's instance data
 
 SKR_API void              skr_renderer_frame_begin         (void);
 SKR_API void              skr_renderer_frame_end           (skr_surface_t** opt_surfaces, uint32_t count);  // Submits the frame, with surface synchronization. Call before xrReleaseSwapchainImage: OpenXR needs the frame's writes queued first

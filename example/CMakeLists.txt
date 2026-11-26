@@ -187,6 +187,7 @@ target_sources(sk_renderer_test PRIVATE
 	scene_pbr.c
 	scene_frame_pacing.c
 	scene_desc_stress.c
+	scene_indirect.c
 	bloom.c
 	text/text.c
 	tools/scene_util.c
@@ -247,6 +248,11 @@ skshaderc_compile_assets(sk_renderer_test ${CMAKE_CURRENT_BINARY_DIR}/generated/
 	assets/shaders/cubemap_reflection.hlsl
 	assets/shaders/cubemap_skybox.hlsl
 	assets/shaders/equirect_to_cubemap.hlsl
+	assets/shaders/indirect_animate.hlsl
+	assets/shaders/indirect_cull.hlsl
+	assets/shaders/indirect_draw.hlsl
+	assets/shaders/indirect_prepare.hlsl
+	assets/shaders/indirect_reset.hlsl
 	assets/shaders/mipgen_alpha_weighted_render.hlsl
 	assets/shaders/orbital_particles.hlsl
 	assets/shaders/pbr.hlsl

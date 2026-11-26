@@ -54,6 +54,7 @@ static const scene_vtable_t* s_scene_types[] = {
 	&scene_stars_vtable,
 	//&scene_yuv_test_vtable,
 	&scene_gi_vtable,
+	&scene_indirect_vtable,
 };
 static const int32_t s_scene_count = sizeof(s_scene_types) / sizeof(s_scene_types[0]);
 

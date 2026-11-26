@@ -28,6 +28,7 @@ void skr_render_list_destroy(skr_render_list_t* ref_list) {
 	_skr_free(ref_list->items);
 	_skr_free(ref_list->instance_data);
 	_skr_free(ref_list->material_data);
+	_skr_free(ref_list->indirect);
 	memset(ref_list, 0, sizeof(*ref_list));
 }
 
@@ -36,6 +37,7 @@ void skr_render_list_clear(skr_render_list_t* ref_list) {
 	ref_list->count              = 0;
 	ref_list->instance_data_used = 0;
 	ref_list->material_data_used = 0;
+	ref_list->indirect_count     = 0;
 	ref_list->needs_sort         = false;
 }
 
@@ -77,9 +79,9 @@ void skr_render_list_add(skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_mate
 	skr_render_list_add_indexed(ref_list, mesh, material, 0, 0, 0, opt_instance_data, single_instance_data_size, instance_count);
 }
 
-void skr_render_list_add_indexed(skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, int32_t first_index, int32_t index_count, int32_t vertex_offset, const void* opt_instance_data, uint32_t single_instance_data_size, uint32_t instance_count) {
-	if (ref_list == NULL || mesh == NULL || material == NULL) return;
-	if (!skr_material_is_valid(material) || material->pipeline_material_idx < 0) return;
+// Adds an item holding the mesh and material state every draw kind needs. NULL when the material can't draw.
+static skr_render_item_t* _skr_render_list_push(skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material) {
+	if (!skr_material_is_valid(material) || material->pipeline_material_idx < 0) return NULL;
 
 	// Vertex formats register lazily on first use; vertex-pulling meshes
 	// (NULL vert_type) draw with no vertex buffers at all
@@ -108,9 +110,6 @@ void skr_render_list_add_indexed(skr_render_list_t* ref_list, skr_mesh_t* mesh, 
 	item->flags = (mesh->ind_format_wgpu == WGPUIndexFormat_Uint32 ? skr_item_flag_index_32bit : 0)
 	            | (mesh->vertex_buffer_count << skr_item_flag_vb_count_shift);
 
-	if (material->instance_buffer_stride > 0 && single_instance_data_size != material->instance_buffer_stride)
-		skr_log(skr_log_warning, "Instance data size mismatch: shader expects %u bytes, got %u bytes", material->instance_buffer_stride, single_instance_data_size);
-
 	// Copy material params at an aligned offset so bind offsets stay legal
 	uint32_t aligned_mat_offset = (ref_list->material_data_used + _SKR_OFFSET_ALIGN - 1) & ~(_SKR_OFFSET_ALIGN - 1);
 	item->param_data_offset = aligned_mat_offset;
@@ -132,6 +131,17 @@ void skr_render_list_add_indexed(skr_render_list_t* ref_list, skr_mesh_t* mesh, 
 		memcpy(&ref_list->material_data[aligned_mat_offset], material->param_buffer, material->param_buffer_size);
 		ref_list->material_data_used = aligned_mat_offset + material->param_buffer_size;
 	}
+	ref_list->needs_sort = true;
+	return item;
+}
+
+void skr_render_list_add_indexed(skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, int32_t first_index, int32_t index_count, int32_t vertex_offset, const void* opt_instance_data, uint32_t single_instance_data_size, uint32_t instance_count) {
+	if (ref_list == NULL || mesh == NULL || material == NULL) return;
+
+	if (material->instance_buffer_stride > 0 && single_instance_data_size != material->instance_buffer_stride)
+		skr_log(skr_log_warning, "Instance data size mismatch: shader expects %u bytes, got %u bytes", material->instance_buffer_stride, single_instance_data_size);
+	skr_render_item_t* item = _skr_render_list_push(ref_list, mesh, material);
+	if (item == NULL) return;
 
 	// The whole list binds as one buffer and each draw addresses its run by
 	// firstInstance, so a run must start on a multiple of its own stride
@@ -155,8 +165,22 @@ void skr_render_list_add_indexed(skr_render_list_t* ref_list, skr_mesh_t* mesh, 
 		memcpy(&ref_list->instance_data[aligned_inst_offset], opt_instance_data, total_size);
 		ref_list->instance_data_used = aligned_inst_offset + total_size;
 	}
+}
 
-	ref_list->needs_sort = true;
+void skr_render_list_add_indirect(skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, const skr_buffer_t* args, uint32_t args_offset, uint32_t draw_count) {
+	if (ref_list == NULL || mesh == NULL || material == NULL || args == NULL || draw_count == 0) return;
+
+	if (ref_list->indirect_count >= ref_list->indirect_capacity) {
+		ref_list->indirect_capacity = ref_list->indirect_capacity == 0 ? 4 : ref_list->indirect_capacity * 2;
+		ref_list->indirect          = (skr_render_indirect_t*)_skr_realloc(ref_list->indirect, ref_list->indirect_capacity * sizeof(skr_render_indirect_t));
+	}
+	skr_render_item_t* item = _skr_render_list_push(ref_list, mesh, material);
+	if (item == NULL) return;
+
+	item->sort_key   = _skr_render_sort_key(material, item->vertex_buffers[0], 0, 0, 0);
+	item->flags     |= skr_item_flag_indirect;
+	item->vert_count = ref_list->indirect_count;
+	ref_list->indirect[ref_list->indirect_count++] = (skr_render_indirect_t){ args->buffer, args_offset, draw_count };
 }
 
 ///////////////////////////////////////////////////////////////////////////////

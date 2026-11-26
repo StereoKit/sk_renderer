@@ -492,7 +492,8 @@ app_t* app_create(int32_t start_scene) {
 	app->scene_types[18] = &scene_pbr_vtable;
 	app->scene_types[19] = &scene_frame_pacing_vtable;
 	app->scene_types[20] = &scene_desc_stress_vtable;
-	app->scene_count = 21;
+	app->scene_types[21] = &scene_indirect_vtable;
+	app->scene_count = 22;
 #ifdef SKR_HAS_VIDEO
 	app->scene_types[app->scene_count++] = &scene_video_vtable;
 #endif

@@ -831,7 +831,7 @@ static void _skr_set_shared_group(uint32_t system_offset, uint32_t instance_offs
 		wgpuRenderPassEncoderSetBindGroup(_pass.passes[v], 0, group, 2, offsets);
 }
 
-static void _skr_draw_item(const skr_render_item_t* item, const _skr_draw_buffers_t* db) {
+static void _skr_draw_item(const skr_render_item_t* item, const skr_render_indirect_t* opt_indirect, const _skr_draw_buffers_t* db) {
 	const _skr_pipeline_material_key_t* key = _skr_pipeline_get_key(item->pipeline_material_idx);
 	if (key == NULL || key->shader == NULL) return;
 
@@ -875,7 +875,19 @@ static void _skr_draw_item(const skr_render_item_t* item, const _skr_draw_buffer
 			if (item->vertex_buffers[b])
 				wgpuRenderPassEncoderSetVertexBuffer(pass, b, item->vertex_buffers[b], 0, WGPU_WHOLE_SIZE);
 
-		if (item->index_buffer && item->index_count > 0) {
+		if (opt_indirect) {
+			// WebGPU reads one draw per call
+			bool     indexed = item->index_buffer != NULL;
+			uint32_t stride  = indexed ? sizeof(skr_draw_indexed_args_t) : sizeof(skr_draw_args_t);
+			if (indexed)
+				wgpuRenderPassEncoderSetIndexBuffer(pass, item->index_buffer,
+					(item->flags & skr_item_flag_index_32bit) ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
+			for (uint32_t d = 0; d < opt_indirect->draw_count; d++) {
+				uint64_t offset = opt_indirect->offset + (uint64_t)d * stride;
+				if (indexed) wgpuRenderPassEncoderDrawIndexedIndirect(pass, opt_indirect->buffer, offset);
+				else         wgpuRenderPassEncoderDrawIndirect       (pass, opt_indirect->buffer, offset);
+			}
+		} else if (item->index_buffer && item->index_count > 0) {
 			wgpuRenderPassEncoderSetIndexBuffer(pass, item->index_buffer,
 				(item->flags & skr_item_flag_index_32bit) ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
 			wgpuRenderPassEncoderDrawIndexed(pass, (uint32_t)item->index_count, item->instance_count, (uint32_t)item->first_index, item->vertex_offset, first_instance);
@@ -920,7 +932,7 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 			.material_offset = material_base + item->param_data_offset,
 			.material_size   = item->param_buffer_size,
 		};
-		_skr_draw_item(item, &db);
+		_skr_draw_item(item, (item->flags & skr_item_flag_indirect) ? &list->indirect[item->vert_count] : NULL, &db);
 	}
 }
 
@@ -955,7 +967,7 @@ void skr_renderer_draw_mesh_immediate(skr_mesh_t* mesh, skr_material_t* material
 	item.flags = ((mesh->ind_format_wgpu == WGPUIndexFormat_Uint32) ? skr_item_flag_index_32bit : 0)
 	           | (mesh->vertex_buffer_count << skr_item_flag_vb_count_shift);
 
-	_skr_draw_item(&item, &db);
+	_skr_draw_item(&item, NULL, &db);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
