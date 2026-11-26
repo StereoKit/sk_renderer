@@ -265,7 +265,9 @@ typedef struct {
 typedef struct {
 	VkDescriptorSet            set;
 	uint64_t                   hash;         // of the writes the set was built from, 0 = empty
-	uint64_t                   key;          // identity of what infos and set hold, see _skr_bind_material; 0 = empty
+	uint64_t                   key;          // identity of the binds infos and set hold, see _skr_bind_material; 0 = empty
+	uint64_t                   layout_uid;   // compared exactly, since slots reuse handles and uids are sequential
+	uint64_t                   params_uid;
 	_skr_desc_info_t*          infos;        // in gfx_template order
 	VkPipelineLayout           layout;
 	VkDescriptorUpdateTemplate gfx_template;

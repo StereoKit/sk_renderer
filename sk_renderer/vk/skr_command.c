@@ -470,9 +470,9 @@ static bool _skr_desc_cache_alloc(_skr_desc_cache_t* ref_cache, VkDescriptorSetL
 
 // Identity of everything a draw's material binds resolve to, globals included.
 // 0 means a bind is missing, so the caller takes the path that reports it.
-static uint64_t _skr_material_key(const skr_material_bind_t* binds, uint32_t bind_ct, uint64_t seed) {
+static uint64_t _skr_material_key(const skr_material_bind_t* binds, uint32_t bind_ct) {
 	_skr_globals_snap_t globals = _skr_globals_snap();
-	uint64_t            key     = seed;
+	uint64_t            key     = 0xcbf29ce484222325ull;
 	for (uint32_t i = 0; i < bind_ct; i++) {
 		const skr_material_bind_t* bind = &binds[i];
 		if ((bind->bind.stage_bits & (skr_stage_vertex | skr_stage_pixel)) == 0) continue;
@@ -502,7 +502,7 @@ static uint64_t _skr_material_key(const skr_material_bind_t* binds, uint32_t bin
 		}
 		key = (key ^ id) * 0x100000001b3ull;
 	}
-	return key | 1;
+	return key != 0 ? key : 1;
 }
 
 // Rebuilds the entry from the full write path. False leaves it empty, which
@@ -568,8 +568,9 @@ bool _skr_bind_material(VkCommandBuffer cmd, int32_t material_idx, int32_t bind_
 	}
 
 	// The param buffer is baked into a cached set, so a ring reallocation rebuilds it
-	uint64_t key = _skr_material_key(binds, bind_count, (layouts->descriptor_layout.uid ^ (params.uid * 0x9E3779B97F4A7C15ull)) + params_size);
-	if (key == 0 || entry->key != key) {
+	uint64_t key = _skr_material_key(binds, bind_count);
+	bool     hit = key != 0 && entry->key == key && entry->layout_uid == layouts->descriptor_layout.uid && entry->params_uid == params.uid;
+	if (!hit) {
 		_skr_desc_writes_t desc;
 		_skr_desc_writes_begin(&desc, material_idx);
 		if (params_size > 0 && params.buffer)
@@ -580,7 +581,9 @@ bool _skr_bind_material(VkCommandBuffer cmd, int32_t material_idx, int32_t bind_
 
 		if (!_skr_material_cache_fill(cache, entry, layouts, binds, bind_count, &desc))
 			return _skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, bind_start, layouts->layout, layouts->descriptor_layout, &desc);
-		entry->key = key;
+		entry->key        = key;
+		entry->layout_uid = layouts->descriptor_layout.uid;
+		entry->params_uid = params.uid;
 	}
 
 	if (entry->note_writes) _skr_cmd_note_writes(_skr_write_graphics);
