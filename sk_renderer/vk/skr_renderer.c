@@ -29,7 +29,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 
 // Query pool has 2 queries per frame (start/end timestamps)
-#define SKR_QUERIES_PER_FRAME 2
 
 ///////////////////////////////////////////////////////////////////////////////
 // Helpers
@@ -124,10 +123,25 @@ void skr_renderer_frame_begin(void) {
 	_skr_vk.cpu_frame_start_ns[_skr_vk.flight_idx] = _skr_time_get_ns();
 	_skr_vk.cpu_frame_wait_ns [_skr_vk.flight_idx] = 0;  // Reset wait time accumulator
 
-	// Reset and write start timestamp
-	uint32_t query_start = _skr_vk.flight_idx * SKR_QUERIES_PER_FRAME;
-	vkCmdResetQueryPool(cmd, _skr_vk.timestamp_pool, query_start, SKR_QUERIES_PER_FRAME);
+	uint32_t query_start = _skr_vk.flight_idx * _SKR_FRAME_QUERIES;
+	vkCmdResetQueryPool(cmd, _skr_vk.timestamp_pool, query_start, _SKR_FRAME_QUERIES);
 	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _skr_vk.timestamp_pool, query_start);
+	_skr_vk.frame_segments[_skr_vk.flight_idx] = 1;
+}
+
+// skr_cmd_flush on the frame thread: closes the segment recorded in cmd, or
+// when opening, starts the next one there. Past the last segment, the final
+// one stretches to cover the rest.
+void _skr_frame_segment_split(VkCommandBuffer cmd, bool opening) {
+	uint32_t* segments = &_skr_vk.frame_segments[_skr_vk.flight_idx];
+	if (*segments >= _SKR_FRAME_SEGMENTS) return;
+	uint32_t query = _skr_vk.flight_idx * _SKR_FRAME_QUERIES + *segments * 2;
+	if (opening) {
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _skr_vk.timestamp_pool, query);
+		*segments += 1;
+	} else {
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _skr_vk.timestamp_pool, query - 1);
+	}
 }
 
 void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
@@ -140,8 +154,8 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 
-	// Write end timestamp
-	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _skr_vk.timestamp_pool, _skr_vk.flight_idx * 2 + 1);
+	uint32_t last_end = _skr_vk.flight_idx * _SKR_FRAME_QUERIES + _skr_vk.frame_segments[_skr_vk.flight_idx] * 2 - 1;
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _skr_vk.timestamp_pool, last_end);
 	_skr_cmd_release(cmd);
 
 	// Gather semaphores and transition surfaces
@@ -180,11 +194,12 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 	// Read timestamps from N-frames-ago (triple buffering delay)
 	if (_skr_vk.frame >= SKR_MAX_FRAMES_IN_FLIGHT) {
 		uint32_t prev_flight = (_skr_vk.flight_idx + 1) % SKR_MAX_FRAMES_IN_FLIGHT;
-		uint32_t query_start = prev_flight * SKR_QUERIES_PER_FRAME;
+		uint32_t query_start = prev_flight * _SKR_FRAME_QUERIES;
+		uint32_t query_count = _skr_vk.frame_segments[prev_flight] * 2;
 
 		VkResult result = vkGetQueryPoolResults(
-			_skr_vk.device, _skr_vk.timestamp_pool, query_start, SKR_QUERIES_PER_FRAME,
-			sizeof(uint64_t) * SKR_QUERIES_PER_FRAME, _skr_vk.frame_timestamps[prev_flight],
+			_skr_vk.device, _skr_vk.timestamp_pool, query_start, query_count,
+			sizeof(uint64_t) * query_count, _skr_vk.frame_timestamps[prev_flight],
 			sizeof(uint64_t), VK_QUERY_RESULT_64_BIT
 		);
 		// This slot's CPU stamps, GPU stamps and present id belong to one
@@ -197,9 +212,11 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 		};
 		uint64_t gpu_end_host_ns = 0;
 		if (result == VK_SUCCESS) {
-			uint64_t start = _skr_vk.frame_timestamps[prev_flight][0];
-			uint64_t end   = _skr_vk.frame_timestamps[prev_flight][1];
-			timing.gpu_time_ns = (uint64_t)((double)(end - start) * (double)_skr_vk.timestamp_period);
+			uint64_t busy = 0;
+			for (uint32_t q = 0; q < query_count; q += 2)
+				busy += _skr_vk.frame_timestamps[prev_flight][q + 1] - _skr_vk.frame_timestamps[prev_flight][q];
+			uint64_t end = _skr_vk.frame_timestamps[prev_flight][query_count - 1];
+			timing.gpu_time_ns = (uint64_t)((double)busy * (double)_skr_vk.timestamp_period);
 			if (_skr_vk.has_calibrated_timestamps && _skr_vk.calib_host_ns != 0)
 				gpu_end_host_ns = _skr_gpu_ticks_to_host_ns(end);
 		}

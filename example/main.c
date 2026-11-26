@@ -323,6 +323,8 @@ static bool main_frame(void* user_data) {
 }
 
 int main(int argc, char* argv[]) {
+	su_platform_args(&argc, &argv);
+
 	// Parse command line arguments
 	int  test_frames   = 0;   // 0 = run normally, >0 = exit after N frames
 	int  start_scene   = -1;  // -1 = use default, >= 0 = start with this scene

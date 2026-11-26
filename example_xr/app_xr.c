@@ -11,6 +11,8 @@
 #include <sk_renderer.h>
 #include <sksc_file.h>
 #include <sk_app.h>
+#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
+#include <cimgui.h>
 
 #include <stdlib.h>
 #include <stddef.h>
@@ -62,6 +64,8 @@ static const int32_t s_scene_count = sizeof(s_scene_types) / sizeof(s_scene_type
 static skr_render_list_t s_render_list;
 static scene_t*          s_scene_current = NULL;
 static int32_t           s_scene_index   = -1;
+static int32_t           s_test_frames   = 0;  // frames per scene in a test run, 0 = interactive
+static int32_t           s_test_frame    = 0;
 static float             s_time          = 0.0f;
 
 ///////////////////////////////////////////
@@ -123,12 +127,15 @@ static void _switch_scene(int32_t new_index) {
 // Public API
 ///////////////////////////////////////////
 
-void app_xr_init(void) {
+void app_xr_init(int32_t test_frames) {
 	su_initialize(_xr_file_read, NULL);
+	// Scene cameras read ImGui's input; this one never gets any
+	igCreateContext(NULL);
 
 	skr_render_list_create(&s_render_list);
 
-	_switch_scene(8);
+	s_test_frames = test_frames;
+	_switch_scene(test_frames > 0 ? 0 : 8);
 }
 
 void app_xr_shutdown(void) {
@@ -139,10 +146,23 @@ void app_xr_shutdown(void) {
 
 	skr_render_list_destroy(&s_render_list);
 
+	igDestroyContext(NULL);
 	su_shutdown();
 }
 
-void app_xr_update(void) {
+bool app_xr_update(void) {
+	if (s_test_frames > 0) {
+		s_test_frame += 1;
+		if (s_test_frame < s_test_frames) return true;
+		s_test_frame = 0;
+		if (s_scene_index + 1 >= s_scene_count) {
+			skr_log(skr_log_info, "XR: Completed every scene, shutting down...");
+			return false;
+		}
+		_switch_scene(s_scene_index + 1);
+		return true;
+	}
+
 	// Left hand select: previous scene, right hand select: next scene
 	if (xr_input.handSelect[0]) {
 		_switch_scene((s_scene_index - 1 + s_scene_count) % s_scene_count);
@@ -150,6 +170,7 @@ void app_xr_update(void) {
 	if (xr_input.handSelect[1]) {
 		_switch_scene((s_scene_index + 1) % s_scene_count);
 	}
+	return true;
 }
 
 void app_xr_update_predicted(void) {

@@ -805,17 +805,26 @@ void _skr_cmd_bind_shared_set(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 }
 
 void _skr_cmd_note_writes(uint32_t writes) {
-	_skr_cmd_get_thread()->pending_writes |= writes;
+	_skr_vk_thread_t* thread = _skr_cmd_get_thread();
+	thread->pending_draw    |= writes;
+	thread->pending_compute |= writes;
 }
 
-// One memory barrier from every pending writer stage to the consumer about to run
+// One memory barrier from every pending writer stage to the consumer about to
+// run. Writes stay pending for the consumers dst_stage doesn't cover.
 static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	if (thread->pending_writes == 0) return;
+	const VkPipelineStageFlags draw_stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const VkPipelineStageFlags compute_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	bool     to_draw    = (dst_stage & draw_stages)    != 0;
+	bool     to_compute = (dst_stage & compute_stages) != 0;
+	uint32_t writes     = (to_draw ? thread->pending_draw : 0) | (to_compute ? thread->pending_compute : 0);
+	if (writes == 0) return;
 
 	VkPipelineStageFlags src_stage = 0;
-	if (thread->pending_writes & _skr_write_compute)  src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-	if (thread->pending_writes & _skr_write_graphics) src_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-	thread->pending_writes = 0;
+	if (writes & _skr_write_compute)  src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (writes & _skr_write_graphics) src_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	if (to_draw)    thread->pending_draw    = 0;
+	if (to_compute) thread->pending_compute = 0;
 
 	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &(VkMemoryBarrier){
 		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1093,7 +1102,10 @@ skr_future_t skr_cmd_flush(void) {
 	}
 
 	// Outstanding acquires keep their ref level and get the next slot
+	bool         frame  = _skr_vk.in_frame && pool->thread_idx == _skr_load_u32(&_skr_vk.main_pool_idx);
+	if (frame) _skr_frame_segment_split(pool->cmd_ring[pool->cur].cmd, false);
 	skr_future_t result = _skr_cmd_submit(pool, NULL, 0, NULL, 0);
 	_skr_cmd_ring_begin(pool);
+	if (frame) _skr_frame_segment_split(pool->cmd_ring[pool->cur].cmd, true);
 	return result;
 }

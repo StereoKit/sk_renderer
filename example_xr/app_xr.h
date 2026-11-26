@@ -3,14 +3,16 @@
 #include <sk_renderer.h>
 #include <openxr/openxr.h>
 
-// Initialize application resources
-void app_xr_init(void);
+// Initialize application resources. test_frames > 0 shows every scene for
+// that many frames in order, instead of switching on hand input.
+void app_xr_init(int32_t test_frames);
 
 // Shutdown application resources
 void app_xr_shutdown(void);
 
-// Update application state (called once per frame)
-void app_xr_update(void);
+// Update application state (called once per frame). False once a test run
+// has shown its last scene.
+bool app_xr_update(void);
 
 // Update with predicted time (called after input prediction)
 void app_xr_update_predicted(void);

@@ -1655,7 +1655,7 @@ bool skr_init(skr_settings_t settings) {
 	vr = vkCreateQueryPool(_skr_vk.device, &(VkQueryPoolCreateInfo){
 		.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 		.queryType  = VK_QUERY_TYPE_TIMESTAMP,
-		.queryCount = 2 * SKR_MAX_FRAMES_IN_FLIGHT,
+		.queryCount = _SKR_FRAME_QUERIES * SKR_MAX_FRAMES_IN_FLIGHT,
 	}, NULL, &_skr_vk.timestamp_pool);
 	SKR_VK_CHECK_RET(vr, "vkCreateQueryPool", false);
 

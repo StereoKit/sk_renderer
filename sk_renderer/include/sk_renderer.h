@@ -917,7 +917,7 @@ SKR_API void              skr_render_list_add              (skr_render_list_t* r
 SKR_API void              skr_render_list_add_indexed      (skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, int32_t first_index, int32_t index_count, int32_t vertex_offset, const void* opt_instance_data, uint32_t single_instance_data_size, uint32_t instance_count);
 
 SKR_API void              skr_renderer_frame_begin         (void);
-SKR_API void              skr_renderer_frame_end           (skr_surface_t** opt_surfaces, uint32_t count);  // Submit frame with surface synchronization
+SKR_API void              skr_renderer_frame_end           (skr_surface_t** opt_surfaces, uint32_t count);  // Submits the frame, with surface synchronization. Call before xrReleaseSwapchainImage: OpenXR needs the frame's writes queued first
 #ifdef SKR_VK
 SKR_API int32_t           skr_renderer_frame_fence_fd      (void);  // Sync FD for the calling thread's most recent submission; call on the frame-submitting thread to get the frame fence. Caller closes it; -1 if unsupported or nothing submitted
 #endif

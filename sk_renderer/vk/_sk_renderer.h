@@ -298,9 +298,14 @@ typedef struct {
 	uint32_t               cur;             // Slot recording now (ref_count > 0) or last submitted
 	uint32_t               thread_idx;
 	_skr_atomic(int32_t)   ref_count;       // Open-buffer depth; other threads read it at submit
-	uint32_t               pending_writes;  // _skr_write_ bits recorded here but not yet made visible
+	uint32_t               pending_draw;    // _skr_write_ bits recorded here but not yet visible to draws
+	uint32_t               pending_compute; // the same, for dispatches
 	bool                   alive;
 } _skr_vk_thread_t;
+
+// A frame split by skr_cmd_flush times each submission separately, so idle gaps between them don't count
+#define _SKR_FRAME_SEGMENTS 4
+#define _SKR_FRAME_QUERIES  (_SKR_FRAME_SEGMENTS * 2)
 
 typedef struct {
 	VkInstance               instance;
@@ -410,7 +415,8 @@ typedef struct {
 	uint32_t                 min_ssbo_offset_align;  // minStorageBufferOffsetAlignment
 	int32_t                  max_msaa_samples;       // Maximum supported MSAA sample count
 	uint32_t                 max_storage_size;       // maxStorageBufferRange, capped by maxMemoryAllocationSize
-	uint64_t                 frame_timestamps[SKR_MAX_FRAMES_IN_FLIGHT][2];  // [frame][start/end]
+	uint64_t                 frame_timestamps[SKR_MAX_FRAMES_IN_FLIGHT][_SKR_FRAME_QUERIES];  // [frame][segment start/end pairs]
+	uint32_t                 frame_segments  [SKR_MAX_FRAMES_IN_FLIGHT];  // submissions the frame's timestamps cover
 
 	// CPU timing (wall-clock time for frame work, excluding vsync)
 	uint64_t                 cpu_frame_start_ns  [SKR_MAX_FRAMES_IN_FLIGHT];
@@ -587,6 +593,7 @@ void                  _skr_cmd_flush_writes                 (VkCommandBuffer cmd
 #define _SKR_FLUSH_FOR_DRAW_ACCESS   (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
 #define _SKR_FLUSH_FOR_COMPUTE_STAGES (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
 #define _SKR_FLUSH_FOR_COMPUTE_ACCESS (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+void                  _skr_frame_segment_split              (VkCommandBuffer cmd, bool opening);
 void                  _skr_shared_set_init                  (void);
 void                  _skr_shared_set_shutdown              (void);
 VkDescriptorSet       _skr_cmd_shared_set                   (skr_bump_result_t system, uint32_t system_size, skr_bump_result_t instance, uint32_t instance_range);

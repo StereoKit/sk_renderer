@@ -20,6 +20,9 @@
 #include <math.h>
 #include <float.h>
 #include <stdio.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////
 // Common Texture Samplers
@@ -776,6 +779,22 @@ static void _su_loader_enqueue(_su_load_type_ type, void* asset) {
 	}
 
 	mtx_unlock(&_su_loader.queue_mutex);
+}
+
+void su_platform_args(int* ref_argc, char*** ref_argv) {
+#ifdef __ANDROID__
+	static char  args[PROP_VALUE_MAX];
+	static char* argv[32];
+	if (__system_property_get("debug.skr.args", args) <= 0) return;
+	int argc = 0;
+	argv[argc++] = (*ref_argv)[0];
+	for (char* arg = strtok(args, " "); arg && argc < 31; arg = strtok(NULL, " ")) argv[argc++] = arg;
+	*ref_argc = argc;
+	*ref_argv = argv;
+#else
+	(void)ref_argc;
+	(void)ref_argv;
+#endif
 }
 
 void su_initialize(su_file_read_fn file_read_callback, void* user_data) {

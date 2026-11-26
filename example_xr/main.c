@@ -16,6 +16,7 @@
 #include <stdbool.h>
 
 #include <sk_app.h>
+#include "scene_util.h"
 
 #ifdef __EMSCRIPTEN__
 	// wgpuCreateInstance and emscripten_webgpu_get_device both come from
@@ -1081,7 +1082,7 @@ static void frame(void) {
 	if (!xr_running) return;
 
 	openxr_poll_actions();
-	app_xr_update();
+	if (!app_xr_update()) xrRequestExitSession(xr_session);
 	openxr_render_frame();
 
 #ifndef __EMSCRIPTEN__
@@ -1096,8 +1097,16 @@ static void frame(void) {
 }
 
 int main(int argc, char* argv[]) {
-	(void)argc;
-	(void)argv;
+	su_platform_args(&argc, &argv);
+
+	// -testall shows every scene in order, for -frames each (default 90)
+	int32_t test_frames = 0;
+	bool    test_all    = false;
+	for (int32_t i = 1; i < argc; i++) {
+		if      (strcmp(argv[i], "-testall") == 0)                test_all    = true;
+		else if (strcmp(argv[i], "-frames")  == 0 && i + 1 < argc) test_frames = atoi(argv[++i]);
+	}
+	test_frames = test_all ? (test_frames > 0 ? test_frames : 90) : 0;
 
 	ska_init(NULL);
 	ska_set_cwd(NULL);
@@ -1116,7 +1125,7 @@ int main(int argc, char* argv[]) {
 	}
 
 	openxr_make_actions();
-	app_xr_init();
+	app_xr_init(test_frames);
 
 #ifdef __EMSCRIPTEN__
 	// window.requestAnimationFrame stops firing once a session goes immersive, so
