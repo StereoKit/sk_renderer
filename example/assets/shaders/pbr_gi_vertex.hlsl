@@ -102,8 +102,8 @@ psIn vs(vsIn input, skr_ids_t ids) {
 	output.uv        = (input.uv * tex_trans.zw) + tex_trans.xy;
 	output.color     = input.color * color;
 
-	// GI probe sampling (per-vertex)
-	float3 uvw = saturate((world_pos - gi_volume_min) * gi_volume_inv);
+	// GI probe sampling (per-vertex), half a probe cell out along the normal
+	float3 uvw = saturate((world_pos - gi_volume_min) * gi_volume_inv + normal * (0.5 / 32.0));
 	float4 shr = gi_sh_r.SampleLevel(gi_sh_r_s, uvw, 0);
 	float4 shg = gi_sh_g.SampleLevel(gi_sh_g_s, uvw, 0);
 	float4 shb = gi_sh_b.SampleLevel(gi_sh_b_s, uvw, 0);

@@ -1,25 +1,15 @@
 //--name = gi_debug_voxel
 
-// Renders instanced cubes colored by voxel radiance.
-// Each cube = one voxel cell. Empty voxels are discarded.
+// Shows the voxel volume by marching an eye ray per pixel through the
+// occupancy pyramid, the same trace the probes use. Drawn as the volume's
+// box, unculled, so it works from inside the volume too.
 
 #include "common.hlsli"
 
-///////////////////////////////////////////
-// Instance Data
-///////////////////////////////////////////
-
-float3 cell_size; // voxel cell dimensions (set per-material, same for all)
-
 struct Inst {
-	float3 pos;   // xyz=voxel center position
-	float  _pad;
+	float4x4 world;
 };
-StructuredBuffer<Inst> inst : register(t12, space0);
-
-///////////////////////////////////////////
-// GI Probe Buffer (b12)
-///////////////////////////////////////////
+StructuredBuffer<Inst> inst : register(t12);
 
 cbuffer GIBuffer : register(b12, space0) {
 	float3 gi_volume_min;
@@ -28,16 +18,10 @@ cbuffer GIBuffer : register(b12, space0) {
 	float  _gi_pad;
 };
 
-///////////////////////////////////////////
-// Voxel Texture
-///////////////////////////////////////////
+StructuredBuffer<uint> gi_vox : register(t2);
+StructuredBuffer<uint> gi_occ : register(t3);
 
-Texture3D<float4> gi_voxel   : register(t9);
-SamplerState      gi_voxel_s : register(s9);
-
-///////////////////////////////////////////
-// Vertex/Pixel Shader I/O
-///////////////////////////////////////////
+#include "gi_voxel.hlsli"
 
 struct vsIn {
 	float3 pos   : SV_POSITION;
@@ -47,46 +31,31 @@ struct vsIn {
 };
 
 struct psIn {
-	float4 pos       : SV_POSITION;
-	float3 normal    : NORMAL0;
-	float3 color     : TEXCOORD0;
+	float4 pos   : SV_POSITION;
+	float3 world : TEXCOORD0;
+	nointerpolation uint view : TEXCOORD1;
 };
 
-///////////////////////////////////////////
-// Vertex Shader
-///////////////////////////////////////////
-
 psIn vs(vsIn input, skr_ids_t ids) {
-	psIn output;
-
-	float3 center = inst[ids.inst].pos;
-
-	// Sample voxel from instance center position
-	float3 uvw       = (center - gi_volume_min) * gi_volume_inv;
-	float3 voxel_uvw = (floor(saturate(uvw) * 32.0) + 0.5) / 32.0;
-	float4 voxel     = gi_voxel.SampleLevel(gi_voxel_s, voxel_uvw, 0);
-
-	uint face_mask = uint(voxel.a + 0.5);
-	if (face_mask == 0) {
-		output.pos    = asfloat(0x7FC00000); // NaN kills the primitive
-		output.normal = float3(0, 0, 0);
-		output.color  = float3(0, 0, 0);
-		return output;
-	}
-
-	uint  count = countbits(face_mask);
-	output.color = voxel.rgb / (float)count;
-
-	float3 world_pos = input.pos * cell_size + center;
-	output.pos       = mul(float4(world_pos, 1), viewproj[ids.view]);
-	output.normal    = input.norm;
-	return output;
+	psIn o;
+	o.world = mul(float4(input.pos, 1), inst[ids.inst].world).xyz;
+	o.pos   = mul(float4(o.world, 1), viewproj[ids.view]);
+	o.view  = ids.view;
+	return o;
 }
 
-///////////////////////////////////////////
-// Pixel Shader
-///////////////////////////////////////////
-
 float4 ps(psIn input) : SV_TARGET {
-	return float4(input.color, 1.0);
+	float3 to_vox = gi_volume_inv * (float)GI_VOX;
+	float3 p0     = (cam_pos[input.view].xyz - gi_volume_min) * to_vox;
+	float3 p1     = (input.world             - gi_volume_min) * to_vox;
+	float3 dir    = normalize(p1 - p0);
+
+	gi_hit_t h = gi_trace(p0, dir, 0.0, 1e6);
+	if (!h.hit) discard;
+
+	// Radiance, plus a little shading by which way the voxel's surfaces face
+	// so unlit voxels still read as shapes
+	uint   word  = gi_vox[gi_vox_index(uint3(h.cell))];
+	float3 faces = float3((word & 3u) != 0u, (word & 12u) != 0u, (word & 48u) != 0u);
+	return float4(gi_unpack_radiance(word) + 0.04 + faces * 0.03, 1);
 }

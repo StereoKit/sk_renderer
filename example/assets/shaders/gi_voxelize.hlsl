@@ -1,36 +1,114 @@
 //--name = gi_voxelize
+//--color:color = 1,1,1,1
+//--tex_trans   = 0,0,1,1
 
-// Compute shader to write captured radiance into a 3D voxel texture.
-// Each dispatch processes one 32x32 capture from one axis-aligned direction,
-// accumulating lit color into the voxel grid.
+// Voxelizes the scene in one raster pass. The scene draws once through three
+// orthographic views, one per axis, into a throwaway target with one pixel
+// per voxel; each fragment keeps only the view down its triangle's dominant
+// axis, so every triangle lands once. A fragment lights itself (sun and
+// shadow, like the main pass) and merges straight into the voxel volume with
+// atomics, along with its occupancy bit.
 
-Texture2D<float4>   capture_tex : register(t0);
-RWTexture3D<float4> voxel_tex   : register(u0);
+#include "common.hlsli"
 
-uint  axis;        // 0=X, 1=Y, 2=Z
-uint  layer_index; // 0-31
-uint  grid_size;   // 32
-uint  flip_x;      // flip pixel X before mapping to texel
-uint  flip_y;      // flip pixel Y before mapping to texel
-uint  face_bit;    // 6-bit face mask for this capture direction
+float4 color;
+float4 tex_trans;
 
-[numthreads(8, 8, 1)]
-void cs(uint3 id : SV_DispatchThreadID) {
-	if (id.x >= grid_size || id.y >= grid_size) return;
+struct Inst {
+	float4x4 world;
+};
+StructuredBuffer<Inst> inst : register(t12);
 
-	float4 color = capture_tex[id.xy];
+cbuffer GIBuffer : register(b12, space0) {
+	float3 gi_volume_min;
+	float  gi_intensity;
+	float3 gi_volume_inv; // 1.0 / (volume_max - volume_min)
+	float  _gi_pad;
+};
 
-	// Correct for view-space axis flips (same mapping as gi_accumulate)
-	uint px = flip_x ? (grid_size - 1 - id.x) : id.x;
-	uint py = flip_y ? (grid_size - 1 - id.y) : id.y;
+cbuffer ShadowBuffer : register(b13, space0) {
+	float4x4 shadow_transform;
+	float3   light_direction;
+	float    shadow_bias;
+	float3   light_color;
+	float    shadow_pixel_size;
+};
 
-	// Map (pixel_x, pixel_y, layer_index) -> 3D texel based on capture axis
-	uint3 texel;
-	if      (axis == 0) texel = uint3(layer_index, py, px); // X-layer: image plane is ZY
-	else if (axis == 1) texel = uint3(px, layer_index, py); // Y-layer: image plane is XZ
-	else                texel = uint3(px, py, layer_index); // Z-layer: image plane is XY
+Texture2D              albedo_tex         : register(t1);
+SamplerState           albedo_tex_s       : register(s1);
+Texture2D              shadow_map         : register(t14);
+SamplerComparisonState shadow_map_sampler : register(s14);
 
-	// Accumulate radiance (rgb) and opacity (a).
-	// Each voxel receives 6 captures per cycle (2 per axis).
-	voxel_tex[texel] += float4(color.rgb, color.a > 0 ? (float)face_bit : 0.0);
+RWStructuredBuffer<uint> gi_vox : register(u2);
+RWStructuredBuffer<uint> gi_occ : register(u3);
+
+#include "gi_voxel.hlsli"
+
+struct vsIn {
+	float3 pos   : SV_POSITION;
+	float3 norm  : NORMAL0;
+	float2 uv    : TEXCOORD0;
+	float4 color : COLOR0;
+};
+
+struct psIn {
+	float4 pos       : SV_POSITION;
+	float3 world     : TEXCOORD0;
+	float3 normal    : NORMAL0;
+	float2 uv        : TEXCOORD1;
+	float4 color     : COLOR0;
+	float3 shadow_uv : TEXCOORD2;
+	nointerpolation uint view : TEXCOORD3;
+};
+
+psIn vs(vsIn input, skr_ids_t ids) {
+	psIn o;
+	float3 world = mul(float4(input.pos, 1), inst[ids.inst].world).xyz;
+	o.pos    = mul(float4(world, 1), viewproj[ids.view]);
+	o.world  = world;
+	o.normal = normalize(mul(float4(input.norm, 0), inst[ids.inst].world).xyz);
+	o.uv     = input.uv * tex_trans.zw + tex_trans.xy;
+	o.color  = input.color * color;
+	o.view   = ids.view;
+
+	float  ndotl = dot(o.normal, light_direction);
+	float  slope = saturate(min(1.0, sqrt(1.0 - ndotl * ndotl) / max(0.001, ndotl)));
+	float4 shadow_pos = mul(float4(world + o.normal * (shadow_bias * slope), 1), shadow_transform);
+	o.shadow_uv = float3(shadow_pos.xy * float2(0.5, -0.5) + 0.5, shadow_pos.z / shadow_pos.w);
+	return o;
+}
+
+float4 ps(psIn input) : SV_TARGET {
+	// The triangle's dominant axis, from derivatives rather than the
+	// interpolated normal, picks the one view that keeps it
+	float3 fn       = abs(cross(ddx(input.world), ddy(input.world)));
+	uint   dominant = fn.x >= fn.y && fn.x >= fn.z ? 0u : (fn.y >= fn.z ? 1u : 2u);
+	if (dominant != input.view) discard;
+
+	int3 v = int3(floor((input.world - gi_volume_min) * gi_volume_inv * (float)GI_VOX));
+	if (any(asuint(v) >= GI_VOX)) discard;
+
+	float3 n      = normalize(input.normal);
+	float  ndotl  = dot(n, light_direction);
+	float  shadow = 0;
+	if (ndotl > 0) {
+		[unroll] for (int y = -1; y <= 1; y++) {
+			[unroll] for (int x = -1; x <= 1; x++)
+				shadow += shadow_map.SampleCmpLevelZero(shadow_map_sampler, input.shadow_uv.xy + float2(x, y) * shadow_pixel_size, input.shadow_uv.z);
+		}
+		shadow *= 1.0 / 9.0;
+	}
+	float3 albedo = albedo_tex.Sample(albedo_tex_s, input.uv).rgb * input.color.rgb;
+	float3 lit    = albedo * light_color * saturate(ndotl) * shadow;
+
+	// The max keeps one fragment whole; face bits gather over all of them, so
+	// the loser's are OR-ed back in
+	uint word  = gi_pack_radiance(lit, gi_faces_of(n));
+	uint index = gi_vox_index(uint3(v));
+	uint prior;
+	InterlockedMax(gi_vox[index], word, prior);
+	uint missing = min(prior, word) & ~max(prior, word) & 63u;
+	if (missing != 0u) InterlockedOr(gi_vox[index], missing);
+	InterlockedOr(gi_occ[gi_occ_word(0u, uint3(v))], gi_occ_bit(uint3(v)));
+	return 0;
 }

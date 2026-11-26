@@ -33,8 +33,9 @@ static const float   SHADOW_MAP_FAR        = 50.0f;
 ///////////////////////////////////////////
 
 #define GI_GRID_SIZE       32
-#define GI_CYCLE_LENGTH    (GI_GRID_SIZE * 3) // 96 frames per full update
-#define GI_CAM_DISTANCE    50.0f
+#define GI_VOXELS          64  // per axis of a cube, a multiple of 64; gi_voxel.hlsli matches
+#define GI_OCC_WORDS       (2 * ((GI_VOXELS / 4) * (GI_VOXELS / 4) * (GI_VOXELS / 4) + (GI_VOXELS / 16) * (GI_VOXELS / 16) * (GI_VOXELS / 16) + (GI_VOXELS / 64) * (GI_VOXELS / 64) * (GI_VOXELS / 64)))
+#define GI_HISTORY         16  // frames the probe mean covers, see gi_trace.hlsl
 #define GI_CAM_NEAR        0.000f
 
 ///////////////////////////////////////////
@@ -118,47 +119,38 @@ typedef struct {
 	skr_material_t floor_material_cubemap;  // cubemap irradiance variant
 	skr_tex_t      floor_texture;
 
-	// GI probe system (single buffer, continuous temporal accumulation)
+	// GI probes: 32^3 L1 SH, rebuilt every frame from the voxels
 	skr_tex_t          gi_sh_r;              // SH R (32^3 rgba128, 3D + compute)
 	skr_tex_t          gi_sh_g;              // SH G
 	skr_tex_t          gi_sh_b;              // SH B
-	skr_tex_t          gi_capture_color;     // 32x32 color render target for captures
-	skr_tex_t          gi_capture_depth;     // 32x32 depth for capture occlusion
-	skr_shader_t       gi_decay_shader;      // Voxel decay (gi_clear.hlsl)
-	skr_compute_t      gi_decay_compute;
-	skr_render_list_t  gi_capture_list;
-	skr_shader_t       gi_capture_shader;    // Simplified diffuse for captures
-	skr_material_t     gi_capture_material;
+	skr_buffer_t       gi_hist;              // GI_HISTORY slots per probe, see gi_trace.hlsl
+	skr_buffer_t       gi_sum;               // the slots' fixed-point running sum
+	skr_shader_t       gi_trace_shader;
+	skr_compute_t      gi_trace;
 	skr_buffer_t       gi_const_buffer;      // GI constant buffer (b12)
-	int32_t            gi_frame;             // 0 to GI_CYCLE_LENGTH-1
 	float              gi_intensity;
-	float              gi_sh_decay;          // SH EMA decay per frame (0.98 = ~50 frame window)
-	uint32_t           gi_total_frames;      // Monotonic frame counter for random seeds
-	int32_t            gi_ray_count;         // Rays per probe per frame (1-8)
+	uint32_t           gi_total_frames;
+	double             gi_scope_ms[2];       // Summed GPU time of the GI scopes, voxelize and probes
+	uint32_t           gi_scope_frames;
+	int32_t            gi_ray_count;         // Rays per probe per frame
 	float              gi_env_mip;           // Cubemap mip for environment fallback
 	float              gi_env_strength;      // Multiplier for environment contribution
 	float3             gi_volume_min;
 	float3             gi_volume_max;
+	bool               gi_volume_computed;   // Volume bounds computed from model?
+	float              gi_prev_model_scale;  // Track for recompute
 
-	// Voxel radiance (double-buffered: build one while reading the other)
-	skr_tex_t          gi_voxel[2];           // 32^3 rgba128, radiance + opacity
-	int32_t            gi_voxel_write;        // Index we're building into (0 or 1)
+	// Voxels: 128^3, written by one raster pass, see gi_voxel.hlsli
+	skr_buffer_t       gi_vox;               // a word per voxel: radiance and face bits
+	skr_buffer_t       gi_occ;               // the occupancy pyramid the traces skip space with
+	skr_tex_t          gi_vox_target;        // 128^2 x3 throwaway the voxelizer rasterizes into
 	skr_shader_t       gi_voxelize_shader;
-	skr_compute_t      gi_voxelize_compute;
-
-	// Fast voxelization (12-view depth-based)
-	skr_tex_t          gi_fast_color;            // 32x32 x6-layer rgba64f array RT
-	skr_tex_t          gi_fast_depth;            // 32x32 x6-layer depth16 array RT
-	skr_shader_t       gi_fast_voxelize_shader;
-	skr_compute_t      gi_fast_voxelize_compute;
-	int32_t            gi_voxel_mode;            // 0=Layer Scan, 1=Fast, 2=Fast Periodic
-	bool               gi_fast_init_done;        // Has fast voxelize run at least once?
-	bool               gi_volume_computed;       // Volume bounds computed from model?
-	float              gi_prev_model_scale;      // Track for recompute
-
-	// Voxel-to-SH conversion (per-frame random ray march with EMA)
-	skr_shader_t       gi_voxel_to_sh_shader;
-	skr_compute_t      gi_voxel_to_sh_compute;
+	skr_material_t     gi_voxelize_material; // the floor's; the model's come from its shader set 1
+	skr_render_list_t  gi_voxelize_list;
+	skr_shader_t       gi_clear_shader;
+	skr_compute_t      gi_clear;
+	skr_shader_t       gi_occupancy_shader;
+	skr_compute_t      gi_occupancy[2];      // levels 1 and 2
 
 	// GI debug visualization
 	skr_shader_t       gi_debug_shader;
@@ -166,15 +158,10 @@ typedef struct {
 	skr_mesh_t         gi_debug_mesh;
 	bool               gi_show_probes;
 	bool               gi_show_voxels;
-	int32_t            gi_debug_mode;    // 0=SH, 1=UVW, 2=L0, 3=SH detail
+	int32_t            gi_debug_mode;    // 0=SH, 1=L0, 2=SH detail
 	skr_shader_t       gi_debug_voxel_shader;
 	skr_material_t     gi_debug_voxel_material;
-	skr_mesh_t         gi_debug_voxel_mesh;
-	bool               gi_stepping;     // Pause auto-advance, step manually
-	bool               gi_step_next;    // Advance one layer then pause
-	skr_shader_t       gi_slice_shader;
-	skr_material_t     gi_slice_material;
-	skr_mesh_t         gi_slice_mesh;
+	skr_mesh_t         gi_debug_voxel_mesh;     // the volume's box, eye rays march from it
 	bool               show_floor;
 
 	// Camera state
@@ -311,10 +298,10 @@ static void _load_model(scene_gi_t* scene, const char* path) {
 	free(scene->model_path);
 
 	skr_material_info_t infos[] = {
-		{ .shader = &scene->shader,            .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
-		{ .shader = &scene->gi_capture_shader, .cull = skr_cull_back,                                  .depth_test = skr_compare_less },
-		{ .shader = &scene->shader_vertex_gi,  .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
-		{ .shader = &scene->shader_cubemap,    .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
+		{ .shader = &scene->shader,             .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
+		{ .shader = &scene->gi_voxelize_shader, .cull = skr_cull_none, .write_mask = skr_write_none,    .depth_test = skr_compare_none },
+		{ .shader = &scene->shader_vertex_gi,   .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
+		{ .shader = &scene->shader_cubemap,     .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
 	};
 	scene->model      = su_gltf_load_ex(path, infos, 4);
 	scene->model_path = strdup(path);
@@ -463,15 +450,13 @@ static scene_t* _scene_gi_create(void) {
 	scene->gi_intensity  = 1.0f;
 	scene->gi_volume_min = (float3){-10.0f, -10.0f, -10.0f};
 	scene->gi_volume_max = (float3){ 10.0f,  10.0f,  10.0f};
-	scene->gi_sh_decay      = 0.99f;
 	scene->gi_total_frames  = 0;
 	scene->gi_ray_count     = 16;
 	scene->gi_env_mip       = 3.0f;
 	scene->gi_env_strength  = 1.0f;
-	scene->gi_frame         = 0;
 	scene->gi_mode          = gi_mode_per_pixel;
 
-	// Create 3D SH textures (single buffer, continuous temporal accumulation)
+	// Create 3D SH textures
 	skr_tex_sampler_t gi_sampler = { .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp };
 	skr_tex_create(skr_tex_fmt_rgba128f, skr_tex_flags_3d | skr_tex_flags_readable | skr_tex_flags_compute,
 		gi_sampler, (skr_vec3i_t){GI_GRID_SIZE, GI_GRID_SIZE, GI_GRID_SIZE}, 1, 1, NULL, &scene->gi_sh_r);
@@ -483,78 +468,58 @@ static scene_t* _scene_gi_create(void) {
 	skr_tex_set_name(&scene->gi_sh_g, "gi_sh_g");
 	skr_tex_set_name(&scene->gi_sh_b, "gi_sh_b");
 
-	// Capture render targets (32x32)
-	skr_tex_create(skr_tex_fmt_rgba64f, skr_tex_flags_writeable | skr_tex_flags_readable,
-		(skr_tex_sampler_t){ .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp },
-		(skr_vec3i_t){GI_GRID_SIZE, GI_GRID_SIZE, 1}, 1, 0, NULL, &scene->gi_capture_color);
-	skr_tex_set_name(&scene->gi_capture_color, "gi_capture_color");
+	// Voxels and their occupancy pyramid. Words start zeroed: empty.
+	skr_buffer_create(NULL, GI_VOXELS * GI_VOXELS * GI_VOXELS, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_vox);
+	skr_buffer_create(NULL, GI_OCC_WORDS, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_occ);
+	skr_buffer_set_name(&scene->gi_vox, "gi_vox");
+	skr_buffer_set_name(&scene->gi_occ, "gi_occ");
+	skr_tex_create(skr_tex_fmt_r8, skr_tex_flags_writeable | skr_tex_flags_array, (skr_tex_sampler_t){0},
+		(skr_vec3i_t){GI_VOXELS, GI_VOXELS, 3}, 1, 1, NULL, &scene->gi_vox_target);
+	skr_tex_set_name(&scene->gi_vox_target, "gi_vox_target");
 
-	skr_tex_create(skr_tex_fmt_depth16, skr_tex_flags_writeable,
-		(skr_tex_sampler_t){ .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp, .anisotropy = 1 },
-		(skr_vec3i_t){GI_GRID_SIZE, GI_GRID_SIZE, 1}, 1, 0, NULL, &scene->gi_capture_depth);
-	skr_tex_set_name(&scene->gi_capture_depth, "gi_capture_depth");
+	// The voxelizer: no depth test and no culling, since every triangle
+	// crossing a voxel counts, and no color, since it writes through atomics
+	scene->gi_voxelize_shader = su_shader_load("shaders/gi_voxelize.hlsl.sks", "gi_voxelize");
+	skr_material_create((skr_material_info_t){
+		.shader     = &scene->gi_voxelize_shader,
+		.cull       = skr_cull_none,
+		.write_mask = skr_write_none,
+		.depth_test = skr_compare_none,
+	}, &scene->gi_voxelize_material);
+	skr_material_set_tex  (&scene->gi_voxelize_material, "albedo_tex", &scene->floor_texture);
+	skr_material_set_param(&scene->gi_voxelize_material, "color",      sksc_shader_var_float, 4, &(skr_vec4_t){1, 1, 1, 1});
+	skr_material_set_param(&scene->gi_voxelize_material, "tex_trans",  sksc_shader_var_float, 4, &(skr_vec4_t){0, 0, 1, 1});
+	skr_render_list_create(&scene->gi_voxelize_list);
 
-	// GI decay compute shader (voxel-only decay at cycle start, SH handled by EMA)
-	scene->gi_decay_shader = su_shader_load("shaders/gi_clear.hlsl.sks", "gi_decay");
-	skr_compute_create(&scene->gi_decay_shader, (skr_compute_info_t){0}, &scene->gi_decay_compute);
+	scene->gi_clear_shader = su_shader_load("shaders/gi_voxel_clear.hlsl.sks", "gi_voxel_clear");
+	skr_compute_create(&scene->gi_clear_shader, (skr_compute_info_t){0}, &scene->gi_clear);
+	skr_compute_set_buffer(&scene->gi_clear, "gi_vox", &scene->gi_vox);
+	skr_compute_set_buffer(&scene->gi_clear, "gi_occ", &scene->gi_occ);
 
-	// Voxel radiance textures (double-buffered)
-	scene->gi_voxel_write = 0;
-	for (int32_t i = 0; i < 2; i++) {
-		skr_tex_create(skr_tex_fmt_rgba128f, skr_tex_flags_3d | skr_tex_flags_readable | skr_tex_flags_compute,
-			gi_sampler, (skr_vec3i_t){GI_GRID_SIZE, GI_GRID_SIZE, GI_GRID_SIZE}, 1, 1, NULL, &scene->gi_voxel[i]);
-		char name[32];
-		snprintf(name, sizeof(name), "gi_voxel_%d", i);
-		skr_tex_set_name(&scene->gi_voxel[i], name);
+	scene->gi_occupancy_shader = su_shader_load("shaders/gi_occupancy.hlsl.sks", "gi_occupancy");
+	for (uint32_t i = 0; i < 2; i++) {
+		skr_compute_create(&scene->gi_occupancy_shader, (skr_compute_info_t){0}, &scene->gi_occupancy[i]);
+		skr_compute_set_buffer(&scene->gi_occupancy[i], "gi_occ", &scene->gi_occ);
+		skr_compute_set_param (&scene->gi_occupancy[i], "level", sksc_shader_var_uint, 1, &(uint32_t){i + 1});
 	}
 
-	// Voxelize compute shader
-	scene->gi_voxelize_shader = su_shader_load("shaders/gi_voxelize.hlsl.sks", "gi_voxelize");
-	skr_compute_create(&scene->gi_voxelize_shader, (skr_compute_info_t){0}, &scene->gi_voxelize_compute);
-	skr_compute_set_tex  (&scene->gi_voxelize_compute, "capture_tex", &scene->gi_capture_color);
-	skr_compute_set_param(&scene->gi_voxelize_compute, "grid_size", sksc_shader_var_uint, 1, &(uint32_t){GI_GRID_SIZE});
-
-	// Fast voxelization render targets (6-layer arrays, same resolution as GI grid)
-	skr_tex_create(skr_tex_fmt_rgba64f,
-		skr_tex_flags_writeable | skr_tex_flags_readable | skr_tex_flags_array,
-		(skr_tex_sampler_t){ .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp },
-		(skr_vec3i_t){GI_GRID_SIZE, GI_GRID_SIZE, 6}, 1, 0, NULL, &scene->gi_fast_color);
-	skr_tex_set_name(&scene->gi_fast_color, "gi_fast_color");
-
-	skr_tex_create(skr_tex_fmt_depth16,
-		skr_tex_flags_writeable | skr_tex_flags_readable | skr_tex_flags_array,
-		(skr_tex_sampler_t){ .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp, .anisotropy = 1 },
-		(skr_vec3i_t){GI_GRID_SIZE, GI_GRID_SIZE, 6}, 1, 0, NULL, &scene->gi_fast_depth);
-	skr_tex_set_name(&scene->gi_fast_depth, "gi_fast_depth");
-
-	// Fast voxelize compute shader
-	scene->gi_fast_voxelize_shader = su_shader_load("shaders/gi_fast_voxelize.hlsl.sks", "gi_fast_voxelize");
-	skr_compute_create(&scene->gi_fast_voxelize_shader, (skr_compute_info_t){0}, &scene->gi_fast_voxelize_compute);
-	skr_compute_set_param(&scene->gi_fast_voxelize_compute, "grid_size", sksc_shader_var_uint, 1, &(uint32_t){GI_GRID_SIZE});
-
-	// Voxel-to-SH conversion (ray march the completed voxel volume → SH)
-	scene->gi_voxel_to_sh_shader = su_shader_load("shaders/gi_voxel_to_sh.hlsl.sks", "gi_voxel_to_sh");
-	skr_compute_create(&scene->gi_voxel_to_sh_shader, (skr_compute_info_t){0}, &scene->gi_voxel_to_sh_compute);
-	skr_compute_set_tex  (&scene->gi_voxel_to_sh_compute, "sh_r", &scene->gi_sh_r);
-	skr_compute_set_tex  (&scene->gi_voxel_to_sh_compute, "sh_g", &scene->gi_sh_g);
-	skr_compute_set_tex  (&scene->gi_voxel_to_sh_compute, "sh_b", &scene->gi_sh_b);
-	skr_compute_set_param(&scene->gi_voxel_to_sh_compute, "grid_size", sksc_shader_var_uint, 1, &(uint32_t){GI_GRID_SIZE});
-
-	// GI capture render list and capture material
-	// Use gi_capture for fast/simple captures, or pbr_gi for full PBR during captures
-	skr_render_list_create(&scene->gi_capture_list);
-	scene->gi_capture_shader = su_shader_load("shaders/gi_capture.hlsl.sks", "gi_capture");
-	//scene->gi_capture_shader = su_shader_load("shaders/pbr_gi.hlsl.sks", "gi_capture_pbr");
-	skr_material_create((skr_material_info_t){
-		.shader     = &scene->gi_capture_shader,
-		.depth_test = skr_compare_less,
-		.cull       = skr_cull_back,
-	}, &scene->gi_capture_material);
-	skr_material_set_tex  (&scene->gi_capture_material, "albedo_tex",      &scene->floor_texture);
-	skr_material_set_tex  (&scene->gi_capture_material, "emission_tex",    &scene->black_texture);
-	skr_material_set_param(&scene->gi_capture_material, "color",           sksc_shader_var_float, 4, &(skr_vec4_t){1, 1, 1, 1});
-	skr_material_set_param(&scene->gi_capture_material, "emission_factor", sksc_shader_var_float, 4, &(skr_vec4_t){0, 0, 0, 0});
-	skr_material_set_param(&scene->gi_capture_material, "tex_trans",       sksc_shader_var_float, 4, &(skr_vec4_t){0, 0, 1, 1});
+	// Probe update and its history: per probe, GI_HISTORY slots of 3 channels
+	// of 4 fp16 coefficients, and their 3 fixed-point int4 sums
+	int32_t probes = GI_GRID_SIZE * GI_GRID_SIZE * GI_GRID_SIZE;
+	skr_buffer_create(NULL, probes * GI_HISTORY * 3, 2 * sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_hist);
+	skr_buffer_create(NULL, probes * 3,              4 * sizeof(int32_t),  skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_sum);
+	skr_buffer_set_name(&scene->gi_hist, "gi_hist");
+	skr_buffer_set_name(&scene->gi_sum,  "gi_sum");
+	scene->gi_trace_shader = su_shader_load("shaders/gi_trace.hlsl.sks", "gi_trace");
+	skr_compute_create(&scene->gi_trace_shader, (skr_compute_info_t){0}, &scene->gi_trace);
+	skr_compute_set_buffer(&scene->gi_trace, "gi_vox",  &scene->gi_vox);
+	skr_compute_set_buffer(&scene->gi_trace, "gi_occ",  &scene->gi_occ);
+	skr_compute_set_buffer(&scene->gi_trace, "gi_hist", &scene->gi_hist);
+	skr_compute_set_buffer(&scene->gi_trace, "gi_sum",  &scene->gi_sum);
+	skr_compute_set_tex   (&scene->gi_trace, "sh_r",    &scene->gi_sh_r);
+	skr_compute_set_tex   (&scene->gi_trace, "sh_g",    &scene->gi_sh_g);
+	skr_compute_set_tex   (&scene->gi_trace, "sh_b",    &scene->gi_sh_b);
+	skr_compute_set_param (&scene->gi_trace, "history", sksc_shader_var_uint, 1, &(uint32_t){GI_HISTORY});
 
 	// GI constant buffer
 	gi_buffer_data_t gi_data = {0};
@@ -574,43 +539,27 @@ static scene_t* _scene_gi_create(void) {
 	scene->gi_debug_mesh = su_mesh_create_sphere(8, 6, 1.0f, (skr_vec4_t){1, 1, 1, 1});
 	skr_mesh_set_name(&scene->gi_debug_mesh, "gi_debug_probe_sphere");
 
-	// Voxel cube debug visualization
+	// Voxel debug view: the volume's box, unculled so it draws from inside
+	// too, marching an eye ray per pixel. It always passes and writes the
+	// box's depth, which keeps the skybox off it.
 	scene->gi_show_voxels = false;
 	scene->gi_debug_voxel_shader = su_shader_load("shaders/gi_debug_voxel.hlsl.sks", "gi_debug_voxel");
 	skr_material_create((skr_material_info_t){
 		.shader     = &scene->gi_debug_voxel_shader,
-		.cull       = skr_cull_back,
+		.cull       = skr_cull_none,
 		.write_mask = skr_write_default,
-		.depth_test = skr_compare_less,
+		.depth_test = skr_compare_always,
 	}, &scene->gi_debug_voxel_material);
 	scene->gi_debug_voxel_mesh = su_mesh_create_cube(1.0f, NULL);
-	skr_mesh_set_name(&scene->gi_debug_voxel_mesh, "gi_debug_voxel_cube");
-
-	// Slice visualization cube (shows active capture slab when stepping)
-	scene->gi_slice_shader = su_shader_load("shaders/unlit.hlsl.sks", "gi_slice");
-	skr_material_create((skr_material_info_t){
-		.shader       = &scene->gi_slice_shader,
-		.cull         = skr_cull_none,
-		.write_mask   = skr_write_rgba,
-		.depth_test   = skr_compare_less,
-		.blend_state  = skr_blend_alpha,
-		.queue_offset = 100,
-	}, &scene->gi_slice_material);
-	skr_vec4_t slice_colors[6] = {
-		{0, 1, 1, 0.15f}, {0, 1, 1, 0.15f}, // cyan
-		{0, 1, 1, 0.15f}, {0, 1, 1, 0.15f},
-		{0, 1, 1, 0.15f}, {0, 1, 1, 0.15f},
-	};
-	scene->gi_slice_mesh = su_mesh_create_cube(1.0f, slice_colors);
-	skr_mesh_set_name(&scene->gi_slice_mesh, "gi_slice_cube");
+	skr_mesh_set_name(&scene->gi_debug_voxel_mesh, "gi_debug_voxel_box");
 
 	// /home/koujaku/Art/Modeling/BounceRoom.glb
-	// Load default assets (shader 0=per-pixel, 1=capture, 2=per-vertex, 3=cubemap)
+	// Load default assets (shader 0=per-pixel, 1=voxelize, 2=per-vertex, 3=cubemap)
 	skr_material_info_t model_infos[] = {
-		{ .shader = &scene->shader,            .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
-		{ .shader = &scene->gi_capture_shader, .cull = skr_cull_back,                                  .depth_test = skr_compare_less },
-		{ .shader = &scene->shader_vertex_gi,  .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
-		{ .shader = &scene->shader_cubemap,    .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
+		{ .shader = &scene->shader,             .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
+		{ .shader = &scene->gi_voxelize_shader, .cull = skr_cull_none, .write_mask = skr_write_none,    .depth_test = skr_compare_none },
+		{ .shader = &scene->shader_vertex_gi,   .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
+		{ .shader = &scene->shader_cubemap,     .cull = skr_cull_back, .write_mask = skr_write_default, .depth_test = skr_compare_less },
 	};
 	scene->model      = su_gltf_load_ex("LightingRoom.glb", model_infos, 4);
 	scene->model_path = strdup("LightingRoom.glb");
@@ -621,13 +570,18 @@ static scene_t* _scene_gi_create(void) {
 
 static void _scene_gi_destroy(scene_t* base) {
 	scene_gi_t* scene = (scene_gi_t*)base;
+	if (scene->gi_scope_frames > 0)
+		su_log(su_log_info, "gi: voxelize %.3f ms, probes %.3f ms (GPU, mean of %u frames)",
+			scene->gi_scope_ms[0] / scene->gi_scope_frames, scene->gi_scope_ms[1] / scene->gi_scope_frames, scene->gi_scope_frames);
 
 	// Globals outlive the scene, so don't leave them pointing at its resources
-	const char* global_texs[] = { "environment_map", "gi_sh_r", "gi_sh_g", "gi_sh_b", "gi_voxel", "shadow_map" };
+	const char* global_texs[] = { "environment_map", "gi_sh_r", "gi_sh_g", "gi_sh_b", "shadow_map" };
 	for (int32_t i = 0; i < (int32_t)(sizeof(global_texs) / sizeof(global_texs[0])); i++)
 		skr_renderer_set_global_tex(global_texs[i], NULL);
 	skr_renderer_set_global_buffer("GIBuffer",     NULL);
 	skr_renderer_set_global_buffer("ShadowBuffer", NULL);
+	skr_renderer_set_global_buffer("gi_vox",       NULL);
+	skr_renderer_set_global_buffer("gi_occ",       NULL);
 
 	// Model
 	su_gltf_destroy(scene->model);
@@ -665,24 +619,24 @@ static void _scene_gi_destroy(scene_t* base) {
 	skr_tex_destroy        (&scene->gi_sh_r);
 	skr_tex_destroy        (&scene->gi_sh_g);
 	skr_tex_destroy        (&scene->gi_sh_b);
-	skr_tex_destroy        (&scene->gi_capture_color);
-	skr_tex_destroy        (&scene->gi_capture_depth);
-	skr_compute_destroy    (&scene->gi_decay_compute);
-	skr_shader_destroy     (&scene->gi_decay_shader);
-	skr_render_list_destroy(&scene->gi_capture_list);
-	skr_material_destroy   (&scene->gi_capture_material);
-	skr_shader_destroy     (&scene->gi_capture_shader);
+	skr_buffer_destroy     (&scene->gi_hist);
+	skr_buffer_destroy     (&scene->gi_sum);
+	skr_compute_destroy    (&scene->gi_trace);
+	skr_shader_destroy     (&scene->gi_trace_shader);
 	skr_buffer_destroy     (&scene->gi_const_buffer);
-	skr_tex_destroy        (&scene->gi_voxel[0]);
-	skr_tex_destroy        (&scene->gi_voxel[1]);
-	skr_compute_destroy    (&scene->gi_voxelize_compute);
+
+	// GI voxels
+	skr_buffer_destroy     (&scene->gi_vox);
+	skr_buffer_destroy     (&scene->gi_occ);
+	skr_tex_destroy        (&scene->gi_vox_target);
+	skr_render_list_destroy(&scene->gi_voxelize_list);
+	skr_material_destroy   (&scene->gi_voxelize_material);
 	skr_shader_destroy     (&scene->gi_voxelize_shader);
-	skr_tex_destroy        (&scene->gi_fast_color);
-	skr_tex_destroy        (&scene->gi_fast_depth);
-	skr_compute_destroy    (&scene->gi_fast_voxelize_compute);
-	skr_shader_destroy     (&scene->gi_fast_voxelize_shader);
-	skr_compute_destroy    (&scene->gi_voxel_to_sh_compute);
-	skr_shader_destroy     (&scene->gi_voxel_to_sh_shader);
+	skr_compute_destroy    (&scene->gi_clear);
+	skr_shader_destroy     (&scene->gi_clear_shader);
+	skr_compute_destroy    (&scene->gi_occupancy[0]);
+	skr_compute_destroy    (&scene->gi_occupancy[1]);
+	skr_shader_destroy     (&scene->gi_occupancy_shader);
 
 	// GI debug
 	skr_mesh_destroy    (&scene->gi_debug_mesh);
@@ -691,9 +645,6 @@ static void _scene_gi_destroy(scene_t* base) {
 	skr_mesh_destroy    (&scene->gi_debug_voxel_mesh);
 	skr_material_destroy(&scene->gi_debug_voxel_material);
 	skr_shader_destroy  (&scene->gi_debug_voxel_shader);
-	skr_mesh_destroy    (&scene->gi_slice_mesh);
-	skr_material_destroy(&scene->gi_slice_material);
-	skr_shader_destroy  (&scene->gi_slice_shader);
 
 	free(scene);
 }
@@ -706,14 +657,26 @@ static void _scene_gi_update(scene_t* base, float delta_time) {
 	scene_gi_t* scene = (scene_gi_t*)base;
 	scene->time       += delta_time;
 	scene->delta_time  = delta_time;
+
+	// Past a warm-up, so loading and first-use pipeline builds don't count
+	skr_gpu_scope_t scopes[32];
+	uint32_t        count = skr_renderer_get_gpu_scopes(scopes, 32);
+	bool            found = false;
+	for (uint32_t i = 0; i < count; i++) {
+		int32_t idx = strcmp(scopes[i].name, "GI voxelize") == 0 ? 0 : strcmp(scopes[i].name, "GI probes") == 0 ? 1 : -1;
+		if (idx < 0 || scene->gi_total_frames < 60) continue;
+		scene->gi_scope_ms[idx] += scopes[i].gpu_ns / 1000000.0;
+		found = true;
+	}
+	if (found) scene->gi_scope_frames++;
 }
 
 ///////////////////////////////////////////
 // GI capture helpers
 ///////////////////////////////////////////
 
-// Compute GI volume bounds from the scaled model.
-// Adds one voxel of padding on each side.
+// Compute GI volume bounds from the scaled model: a cube around its longest
+// side, so voxels and probe cells are cubes too, plus a little padding.
 static void _gi_update_volume_bounds(scene_gi_t* scene, su_bounds_t model_bounds, float scale) {
 	// Model is scaled from its own origin, no translation
 	float3 scene_min = {
@@ -727,137 +690,38 @@ static void _gi_update_volume_bounds(scene_gi_t* scene, su_bounds_t model_bounds
 		model_bounds.max.z * scale,
 	};
 
-	// Pad by ~1.137 voxels on each side to offset grid from unit-aligned geometry
+	// Pad by ~1.137 probe cells on each side to offset grid from unit-aligned geometry
 	float3 tight_size = float3_sub(scene_max, scene_min);
-	float3 padding    = float3_mul_s(tight_size, 1.137f / (float)(GI_GRID_SIZE - 2.0f * 1.137f));
-	scene->gi_volume_min = float3_sub(scene_min, padding);
-	scene->gi_volume_max = float3_add(scene_max, padding);
+	float  side       = fmaxf(tight_size.x, fmaxf(tight_size.y, tight_size.z));
+	float  half       = 0.5f * side * (float)GI_GRID_SIZE / ((float)GI_GRID_SIZE - 2.0f * 1.137f);
+	float3 center     = float3_mul_s(float3_add(scene_min, scene_max), 0.5f);
+	scene->gi_volume_min = float3_sub(center, (float3){half, half, half});
+	scene->gi_volume_max = float3_add(center, (float3){half, half, half});
 
 	scene->gi_volume_computed  = true;
 	scene->gi_prev_model_scale = scene->model_scale;
-	scene->gi_fast_init_done   = false;
-	scene->gi_frame            = 0;
 }
 
-// Build an orthographic view/proj for capturing one axis-aligned direction.
-// axis: 0=X, 1=Y, 2=Z. dir_sign: +1 or -1.
-// layer_pos: world-space position at the cell EDGE along the capture axis.
-// Camera looks through the full cell depth (near=0, far=cell_size).
-static void _gi_build_capture_camera(
-	float3 vol_min, float3 vol_max,
-	int32_t axis, float dir_sign, float layer_pos,
-	float4x4* out_view, float4x4* out_proj, float4x4* out_viewproj)
-{
-	float3 center = {
-		(vol_min.x + vol_max.x) * 0.5f,
-		(vol_min.y + vol_max.y) * 0.5f,
-		(vol_min.z + vol_max.z) * 0.5f,
-	};
-	float3 cam_pos = center;
-	float3 up      = {0, 1, 0};
-
-	// Place camera at the layer position along the capture axis.
-	if      (axis == 0) { cam_pos.x = layer_pos; }
-	else if (axis == 1) { cam_pos.y = layer_pos; up = (float3){0, 0, -1}; }
-	else                { cam_pos.z = layer_pos; }
-
-	// Look outward in the capture direction.
-	float3 forward = {0, 0, 0};
-	if      (axis == 0) forward = (float3){dir_sign, 0, 0};
-	else if (axis == 1) forward = (float3){0, dir_sign, 0};
-	else                forward = (float3){0, 0, dir_sign};
-
-	float3 cam_target = float3_add(cam_pos, forward);
-	*out_view = float4x4_lookat(cam_pos, cam_target, up);
-
-	// Orthographic half-extents cover the perpendicular axes of the volume.
-	float half_a, half_b;
-	if (axis == 0) {
-		half_a = (vol_max.z - vol_min.z) * 0.5f;
-		half_b = (vol_max.y - vol_min.y) * 0.5f;
-	} else if (axis == 1) {
-		half_a = (vol_max.x - vol_min.x) * 0.5f;
-		half_b = (vol_max.z - vol_min.z) * 0.5f;
-	} else {
-		half_a = (vol_max.x - vol_min.x) * 0.5f;
-		half_b = (vol_max.y - vol_min.y) * 0.5f;
-	}
-
-	// Camera is at cell edge, far plane covers full cell depth.
-	// Both +dir and -dir see the entire cell from opposite edges.
-	float cell_size;
-	if      (axis == 0) cell_size = (vol_max.x - vol_min.x) / GI_GRID_SIZE;
-	else if (axis == 1) cell_size = (vol_max.y - vol_min.y) / GI_GRID_SIZE;
-	else                cell_size = (vol_max.z - vol_min.z) / GI_GRID_SIZE;
-	float far_dist = cell_size;
-
-	*out_proj     = float4x4_orthographic(-half_a, half_a, -half_b, half_b, GI_CAM_NEAR, far_dist);
-	*out_viewproj = float4x4_mul(*out_proj, *out_view);
-}
-
-///////////////////////////////////////////
-// Fast voxelization (6-view depth-based)
-///////////////////////////////////////////
-
-// Build 6 orthographic cameras along major axes for fast voxelization.
-// from_center=true:  cameras at volume center, looking outward (far = half_size)
-// from_center=false: cameras at volume edges, looking inward (far = full_size)
-static void _gi_build_fast_cameras(
-	float3 vol_min, float3 vol_max, bool from_center,
-	su_system_buffer_t* out_sys)
-{
-	float3 center    = float3_mul_s(float3_add(vol_min, vol_max), 0.5f);
-	float3 vol_size  = float3_sub(vol_max, vol_min);
-	float3 half_size = float3_mul_s(vol_size, 0.5f);
-
+// Three orthographic views over the volume, one down each axis with a pixel
+// per voxel, each from the volume's near face through all of it
+static void _gi_voxel_cameras(float3 vol_min, float3 vol_max, su_system_buffer_t* out_sys) {
+	float3 size   = float3_sub(vol_max, vol_min);
+	float3 center = float3_mul_s(float3_add(vol_min, vol_max), 0.5f);
 	memset(out_sys, 0, sizeof(*out_sys));
-	out_sys->view_count = 6;
+	out_sys->view_count = 3;
 
-	// Views: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
-	float3 forwards[6] = {
-		{ 1, 0, 0}, {-1, 0, 0},
-		{ 0, 1, 0}, { 0,-1, 0},
-		{ 0, 0, 1}, { 0, 0,-1},
-	};
-	float3 ups[6] = {
-		{0, 1, 0}, {0, 1, 0},
-		{0, 0,-1}, {0, 0,-1},
-		{0, 1, 0}, {0, 1, 0},
-	};
-	float axis_sizes[3]   = { vol_size.x,  vol_size.y,  vol_size.z  };
-	float half_sizes[3]   = { half_size.x, half_size.y, half_size.z };
-	float vol_min_arr[3]  = { vol_min.x,   vol_min.y,   vol_min.z   };
-	float vol_max_arr[3]  = { vol_max.x,   vol_max.y,   vol_max.z   };
-
-	for (int32_t i = 0; i < 6; i++) {
-		int32_t axis        = i / 2;
-		bool    is_positive = (i % 2 == 0);
-
-		float3 cam_pos  = center;
-		float  far_dist;
-
-		if (from_center) {
-			far_dist = half_sizes[axis];
-		} else {
-			far_dist = axis_sizes[axis];
-			// Place camera at the near edge
-			float edge = is_positive ? vol_min_arr[axis] : vol_max_arr[axis];
-			if      (axis == 0) cam_pos.x = edge;
-			else if (axis == 1) cam_pos.y = edge;
-			else                cam_pos.z = edge;
-		}
-
-		float3   target = float3_add(cam_pos, forwards[i]);
-		float4x4 view   = float4x4_lookat(cam_pos, target, ups[i]);
-
-		// Orthographic bounds (perpendicular axes)
-		float half_a, half_b;
-		if      (axis == 0) { half_a = half_size.z; half_b = half_size.y; }
-		else if (axis == 1) { half_a = half_size.x; half_b = half_size.z; }
-		else                { half_a = half_size.x; half_b = half_size.y; }
-
-		float4x4 proj = float4x4_orthographic(-half_a, half_a, -half_b, half_b, GI_CAM_NEAR, far_dist);
-
+	const float3 forwards[3] = { {1, 0, 0}, {0, 1,  0}, {0, 0, 1} };
+	const float3 ups     [3] = { {0, 1, 0}, {0, 0, -1}, {0, 1, 0} };
+	const float  half_a  [3] = { size.z * 0.5f, size.x * 0.5f, size.x * 0.5f };
+	const float  half_b  [3] = { size.y * 0.5f, size.z * 0.5f, size.y * 0.5f };
+	const float  depth   [3] = { size.x, size.y, size.z };
+	for (int32_t i = 0; i < 3; i++) {
+		float3 cam_pos = center;
+		if      (i == 0) cam_pos.x = vol_min.x;
+		else if (i == 1) cam_pos.y = vol_min.y;
+		else             cam_pos.z = vol_min.z;
+		float4x4 view = float4x4_lookat(cam_pos, float3_add(cam_pos, forwards[i]), ups[i]);
+		float4x4 proj = float4x4_orthographic(-half_a[i], half_a[i], -half_b[i], half_b[i], GI_CAM_NEAR, depth[i]);
 		out_sys->view      [i] = view;
 		out_sys->projection[i] = proj;
 		out_sys->viewproj  [i] = float4x4_mul(proj, view);
@@ -866,92 +730,50 @@ static void _gi_build_fast_cameras(
 	}
 }
 
-// Run complete fast voxelization: 2 passes (center-out + edges-in), then swap buffers.
-static void _gi_run_fast_voxelize(
-	scene_gi_t*        scene,
-	float4x4           floor_instance,
-	float4x4           model_transform,
-	su_gltf_state_     model_state)
-{
-	float3 vol_size = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
+// One frame of GI: empty last frame's bricks, voxelize the scene in one raster
+// pass, build the occupancy mips, then update every probe. The shadow map and
+// the GIBuffer global have to be current, since the voxelizer lights with them.
+static void _gi_update(scene_gi_t* scene, float4x4 floor_instance, float4x4 model_transform, su_gltf_state_ model_state) {
+	const int32_t bricks = GI_VOXELS / 4;
 
-	// Clear voxel write buffer
-	skr_compute_set_tex  (&scene->gi_decay_compute, "voxel", &scene->gi_voxel[scene->gi_voxel_write]);
-	skr_compute_set_param(&scene->gi_decay_compute, "decay", sksc_shader_var_float, 1, &(float){0.0f});
-	int32_t clear_dispatch = (GI_GRID_SIZE + 3) / 4;
-	skr_compute_execute(&scene->gi_decay_compute, clear_dispatch, clear_dispatch, clear_dispatch);
+	skr_gpu_scope_begin("GI voxelize");
+	skr_compute_execute(&scene->gi_clear, bricks / 4, bricks / 4, bricks / 4);
 
-	// Set GI intensity to 0 during captures (prevent feedback)
-	gi_buffer_data_t gi_capture_data = {
-		.gi_volume_min = scene->gi_volume_min,
-		.gi_intensity  = 1.0f,
-		.gi_volume_inv = {
-			1.0f / vol_size.x,
-			1.0f / vol_size.y,
-			1.0f / vol_size.z,
-		},
+	su_system_buffer_t vox_sys;
+	_gi_voxel_cameras(scene->gi_volume_min, scene->gi_volume_max, &vox_sys);
+	if (scene->show_floor)
+		skr_render_list_add(&scene->gi_voxelize_list, &scene->floor_mesh, &scene->gi_voxelize_material, &floor_instance, sizeof(float4x4), 1);
+	if (model_state == su_gltf_state_ready)
+		su_gltf_add_to_render_list_shader(scene->model, &scene->gi_voxelize_list, &model_transform, 1);
+	skr_pass_t pass = {
+		.color      = &scene->gi_vox_target,
+		.clear      = skr_clear_color_discard,
+		.viewport   = {0, 0, (float)GI_VOXELS, (float)GI_VOXELS},
+		.scissor    = {0, 0, GI_VOXELS, GI_VOXELS},
+		.view_count = 3,
 	};
-	skr_buffer_set(&scene->gi_const_buffer, &gi_capture_data, sizeof(gi_buffer_data_t));
-	skr_renderer_set_global_buffer("GIBuffer", &scene->gi_const_buffer);
+	skr_pass_add_draw(&pass, &scene->gi_voxelize_list, &vox_sys, sizeof(su_system_buffer_t));
+	skr_pass_submit  (&pass);
+	skr_render_list_clear(&scene->gi_voxelize_list);
 
-	// Bind SH textures globally (shader sees zeros since gi_intensity=0)
-	skr_renderer_set_global_tex("gi_sh_r", &scene->gi_sh_r);
-	skr_renderer_set_global_tex("gi_sh_g", &scene->gi_sh_g);
-	skr_renderer_set_global_tex("gi_sh_b", &scene->gi_sh_b);
+	skr_compute_execute(&scene->gi_occupancy[0], bricks / 4,  bricks / 4,  bricks / 4);
+	skr_compute_execute(&scene->gi_occupancy[1], bricks / 16, bricks / 16, bricks / 16);
+	skr_gpu_scope_end();
 
-	// Shadow data needs to be bound for the capture shader
-	skr_renderer_set_global_buffer("ShadowBuffer", &scene->shadow_buffer);
-	skr_renderer_set_global_tex   ("shadow_map",   &scene->shadow_map);
-
-	// Two passes: center outward, then edges inward
-	bool passes[2] = { true, false };
-	for (int32_t pass = 0; pass < 2; pass++) {
-		bool from_center = passes[pass];
-
-		su_system_buffer_t cap_sys;
-		_gi_build_fast_cameras(scene->gi_volume_min, scene->gi_volume_max, from_center, &cap_sys);
-		cap_sys.time = scene->time;
-		if (scene->cubemap_ready) {
-			cap_sys.cubemap_info = (float4){
-				(float)scene->cubemap_texture.size.x,
-				(float)scene->cubemap_texture.size.y,
-				(float)scene->cubemap_texture.mip_levels,
-				0.0f
-			};
-		}
-
-		// Render scene into 6-layer capture RT (uses pass system for multi-view fallback)
-		if (scene->show_floor)
-			skr_render_list_add(&scene->gi_capture_list, &scene->floor_mesh, &scene->gi_capture_material, &floor_instance, sizeof(float4x4), 1);
-		if (model_state == su_gltf_state_ready) {
-			su_gltf_add_to_render_list_shader(scene->model, &scene->gi_capture_list, &model_transform, 1);
-		}
-
-		skr_pass_t gi_pass = {
-			.color       = &scene->gi_fast_color,
-			.depth       = &scene->gi_fast_depth,
-			.clear       = skr_clear_all,
-			.clear_color = {0, 0, 0, 0},
-			.clear_depth = 1.0f,
-			.viewport    = {0, 0, (float)GI_GRID_SIZE, (float)GI_GRID_SIZE},
-			.scissor     = {0, 0, GI_GRID_SIZE, GI_GRID_SIZE},
-			.view_count  = cap_sys.view_count,
-		};
-		skr_pass_add_draw(&gi_pass, &scene->gi_capture_list, &cap_sys, sizeof(su_system_buffer_t));
-		skr_pass_submit(&gi_pass);
-		skr_render_list_clear(&scene->gi_capture_list);
-
-		// Dispatch fast voxelize compute: map depth captures to 3D voxels
-		uint32_t from_center_val = from_center ? 1 : 0;
-		skr_compute_set_tex  (&scene->gi_fast_voxelize_compute, "capture_color", &scene->gi_fast_color);
-		skr_compute_set_tex  (&scene->gi_fast_voxelize_compute, "capture_depth", &scene->gi_fast_depth);
-		skr_compute_set_tex  (&scene->gi_fast_voxelize_compute, "voxel_tex",     &scene->gi_voxel[scene->gi_voxel_write]);
-		skr_compute_set_param(&scene->gi_fast_voxelize_compute, "from_center",   sksc_shader_var_uint, 1, &from_center_val);
-		skr_compute_execute(&scene->gi_fast_voxelize_compute, (GI_GRID_SIZE + 7) / 8, (GI_GRID_SIZE + 7) / 8, 6);
-	}
-
-	// Swap voxel buffers (fast mode completes in one frame)
-	scene->gi_voxel_write = 1 - scene->gi_voxel_write;
+	skr_gpu_scope_begin("GI probes");
+	float3 size      = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
+	float3 vox_per_m = { GI_VOXELS / size.x, GI_VOXELS / size.y, GI_VOXELS / size.z };
+	uint32_t slot    = scene->gi_total_frames % GI_HISTORY;
+	uint32_t rays    = (uint32_t)scene->gi_ray_count;
+	skr_compute_set_param(&scene->gi_trace, "slot",         sksc_shader_var_uint,  1, &slot);
+	skr_compute_set_param(&scene->gi_trace, "ray_count",    sksc_shader_var_uint,  1, &rays);
+	skr_compute_set_param(&scene->gi_trace, "env_mip",      sksc_shader_var_float, 1, &scene->gi_env_mip);
+	skr_compute_set_param(&scene->gi_trace, "env_strength", sksc_shader_var_float, 1, &scene->gi_env_strength);
+	skr_compute_set_param(&scene->gi_trace, "vox_per_m",    sksc_shader_var_float, 3, &vox_per_m);
+	skr_compute_set_tex  (&scene->gi_trace, "env_cubemap",  &scene->cubemap_texture);
+	skr_compute_execute  (&scene->gi_trace, GI_GRID_SIZE / 4, GI_GRID_SIZE / 4, GI_GRID_SIZE / 4);
+	scene->gi_total_frames++;
+	skr_gpu_scope_end();
 }
 
 ///////////////////////////////////////////
@@ -1030,182 +852,6 @@ static void _scene_gi_render(scene_t* base, int32_t width, int32_t height, skr_r
 	};
 	skr_buffer_set(&scene->shadow_buffer, &shadow_data, sizeof(shadow_buffer_data_t));
 
-	// --- GI voxelization (mode-based dispatch) ---
-	// Fast voxelize always runs once at startup for immediate data.
-	// After that, behavior depends on gi_voxel_mode:
-	//   0 = Layer Scan: progressive 96-frame cycle (cheapest per-frame, most detailed)
-	//   1 = Fast: re-voxelize every frame (most responsive to scene changes)
-	//   2 = Fast Periodic: re-voxelize every 96 frames (same cadence as layer scan)
-	if (scene->gi_mode != gi_mode_cubemap) {
-		bool run_fast = !scene->gi_fast_init_done ||
-		                (scene->gi_voxel_mode == 1) ||
-		                (scene->gi_voxel_mode == 2 && scene->gi_frame == 0);
-		// Layer scan only runs in mode 0, respects stepping
-		bool run_scan = (scene->gi_voxel_mode == 0) && (!scene->gi_stepping || scene->gi_step_next);
-		// Advance frame in non-scan modes always, in scan mode only when not paused
-		bool should_advance = (scene->gi_voxel_mode != 0) || run_scan;
-
-		if (run_fast) {
-			_gi_run_fast_voxelize(scene, floor_instance, model_transform, state);
-			scene->gi_fast_init_done = true;
-		}
-
-		if (run_scan) {
-			scene->gi_step_next = false;
-
-			float3 vol_size = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
-
-			if (scene->gi_frame == 0) {
-				// Clear voxel texture at cycle start
-				skr_compute_set_tex  (&scene->gi_decay_compute, "voxel", &scene->gi_voxel[scene->gi_voxel_write]);
-				skr_compute_set_param(&scene->gi_decay_compute, "decay", sksc_shader_var_float, 1, &(float){0.0f});
-				int32_t clear_dispatch = (GI_GRID_SIZE + 3) / 4;
-				skr_compute_execute(&scene->gi_decay_compute, clear_dispatch, clear_dispatch, clear_dispatch);
-			}
-
-			int32_t axis  = scene->gi_frame / GI_GRID_SIZE;  // 0=X, 1=Y, 2=Z
-			int32_t layer = scene->gi_frame % GI_GRID_SIZE;
-
-			// During captures: set gi_intensity=0 so pbr_gi shader doesn't sample GI (no feedback)
-			gi_buffer_data_t gi_capture_data = {
-				.gi_volume_min = scene->gi_volume_min,
-				.gi_intensity  = 1.0f,
-				.gi_volume_inv = {
-					1.0f / vol_size.x,
-					1.0f / vol_size.y,
-					1.0f / vol_size.z,
-				},
-			};
-			skr_buffer_set(&scene->gi_const_buffer, &gi_capture_data, sizeof(gi_buffer_data_t));
-			skr_renderer_set_global_buffer("GIBuffer", &scene->gi_const_buffer);
-
-			// Bind SH textures globally (shader sees zeros since gi_intensity=0)
-			skr_renderer_set_global_tex("gi_sh_r", &scene->gi_sh_r);
-			skr_renderer_set_global_tex("gi_sh_g", &scene->gi_sh_g);
-			skr_renderer_set_global_tex("gi_sh_b", &scene->gi_sh_b);
-
-			// Capture +direction and -direction
-			float dir_signs[2] = { 1.0f, -1.0f };
-			for (int32_t d = 0; d < 2; d++) {
-				float    dir_sign = dir_signs[d];
-				float    edge_offset = (dir_sign > 0) ? (float)layer : (float)(layer + 1);
-				float    layer_pos;
-				if      (axis == 0) { layer_pos = scene->gi_volume_min.x + edge_offset * vol_size.x / GI_GRID_SIZE; }
-				else if (axis == 1) { layer_pos = scene->gi_volume_min.y + edge_offset * vol_size.y / GI_GRID_SIZE; }
-				else                { layer_pos = scene->gi_volume_min.z + edge_offset * vol_size.z / GI_GRID_SIZE; }
-
-				float4x4 cap_view, cap_proj, cap_viewproj;
-				_gi_build_capture_camera(scene->gi_volume_min, scene->gi_volume_max,
-					axis, dir_sign, layer_pos, &cap_view, &cap_proj, &cap_viewproj);
-
-				su_system_buffer_t cap_sys = {0};
-				cap_sys.view_count   = 1;
-				cap_sys.view      [0] = cap_view;
-				cap_sys.projection[0] = cap_proj;
-				cap_sys.viewproj  [0] = cap_viewproj;
-				cap_sys.time          = scene->time;
-				if (scene->cubemap_ready) {
-					cap_sys.cubemap_info = (float4){
-						(float)scene->cubemap_texture.size.x,
-						(float)scene->cubemap_texture.size.y,
-						(float)scene->cubemap_texture.mip_levels,
-						0.0f
-					};
-				}
-
-				// Shadow data needs to be bound for the PBR shader during capture
-				skr_renderer_set_global_buffer("ShadowBuffer", &scene->shadow_buffer);
-				skr_renderer_set_global_tex   ("shadow_map",   &scene->shadow_map);
-
-				// Render scene into capture RT
-				if (scene->show_floor)
-					skr_render_list_add(&scene->gi_capture_list, &scene->floor_mesh, &scene->gi_capture_material, &floor_instance, sizeof(float4x4), 1);
-				if (state == su_gltf_state_ready) {
-					su_gltf_add_to_render_list_shader(scene->model, &scene->gi_capture_list, &model_transform, 1);
-				}
-
-				skr_pass_t cap_pass = {
-					.color       = &scene->gi_capture_color,
-					.depth       = &scene->gi_capture_depth,
-					.clear       = skr_clear_all,
-					.clear_color = {0, 0, 0, 0},
-					.clear_depth = 1.0f,
-					.viewport    = {0, 0, (float)GI_GRID_SIZE, (float)GI_GRID_SIZE},
-					.scissor     = {0, 0, GI_GRID_SIZE, GI_GRID_SIZE},
-				};
-				skr_pass_add_draw(&cap_pass, &scene->gi_capture_list, &cap_sys, sizeof(su_system_buffer_t));
-				skr_pass_submit  (&cap_pass);
-				skr_render_list_clear(&scene->gi_capture_list);
-
-				// Voxelize: write captured radiance into the voxel build buffer
-				uint32_t flip_x_val = 0, flip_y_val = (axis != 1) ? 1 : 0;
-				if      (axis == 0) { flip_x_val = (dir_sign > 0) ? 0 : 1; }
-				else if (axis == 1) { flip_x_val = (dir_sign > 0) ? 1 : 0; }
-				else                { flip_x_val = (dir_sign > 0) ? 1 : 0; }
-
-				// Face bit from capture direction: camera looking +axis sees surfaces facing -axis
-				uint32_t face_bit;
-				if      (axis == 0) face_bit = (dir_sign > 0) ? 2  : 1;
-				else if (axis == 1) face_bit = (dir_sign > 0) ? 8  : 4;
-				else                face_bit = (dir_sign > 0) ? 32 : 16;
-
-				skr_compute_set_tex  (&scene->gi_voxelize_compute, "voxel_tex",   &scene->gi_voxel[scene->gi_voxel_write]);
-				skr_compute_set_param(&scene->gi_voxelize_compute, "axis",        sksc_shader_var_uint, 1, &(uint32_t){axis});
-				skr_compute_set_param(&scene->gi_voxelize_compute, "layer_index", sksc_shader_var_uint, 1, &(uint32_t){layer});
-				skr_compute_set_param(&scene->gi_voxelize_compute, "flip_x",      sksc_shader_var_uint, 1, &flip_x_val);
-				skr_compute_set_param(&scene->gi_voxelize_compute, "flip_y",      sksc_shader_var_uint, 1, &flip_y_val);
-				skr_compute_set_param(&scene->gi_voxelize_compute, "face_bit",    sksc_shader_var_uint, 1, &face_bit);
-				skr_compute_execute(&scene->gi_voxelize_compute, (GI_GRID_SIZE + 7) / 8, (GI_GRID_SIZE + 7) / 8, 1);
-			}
-
-			// Swap voxel buffers at cycle end (before frame increment)
-			if (scene->gi_frame == GI_CYCLE_LENGTH - 1) {
-				scene->gi_voxel_write = 1 - scene->gi_voxel_write;
-			}
-		}
-
-		if (should_advance) {
-			// Voxel-to-SH runs every advancing frame (EMA accumulation)
-			skr_compute_set_tex  (&scene->gi_voxel_to_sh_compute, "voxel_tex",    &scene->gi_voxel[1 - scene->gi_voxel_write]);
-			skr_compute_set_param(&scene->gi_voxel_to_sh_compute, "frame_seed",   sksc_shader_var_uint,  1, &scene->gi_total_frames);
-			skr_compute_set_param(&scene->gi_voxel_to_sh_compute, "sh_decay",     sksc_shader_var_float, 1, &scene->gi_sh_decay);
-			skr_compute_set_param(&scene->gi_voxel_to_sh_compute, "ray_count",    sksc_shader_var_uint,  1, &scene->gi_ray_count);
-			skr_compute_set_tex  (&scene->gi_voxel_to_sh_compute, "env_cubemap",  &scene->cubemap_texture);
-			skr_compute_set_param(&scene->gi_voxel_to_sh_compute, "env_mip",      sksc_shader_var_float, 1, &scene->gi_env_mip);
-			skr_compute_set_param(&scene->gi_voxel_to_sh_compute, "env_strength", sksc_shader_var_float, 1, &scene->gi_env_strength);
-			int32_t vts_dispatch = (GI_GRID_SIZE + 3) / 4;
-			skr_compute_execute(&scene->gi_voxel_to_sh_compute, vts_dispatch, vts_dispatch, vts_dispatch);
-
-			scene->gi_frame = (scene->gi_frame + 1) % GI_CYCLE_LENGTH;
-			scene->gi_total_frames++;
-		}
-	}
-
-	// --- Bind GI for main pass ---
-	{
-		float3 vol_size = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
-		gi_buffer_data_t gi_data = {
-			.gi_volume_min = scene->gi_volume_min,
-			.gi_intensity  = scene->gi_mode != gi_mode_cubemap ? scene->gi_intensity : 0.0f,
-			.gi_volume_inv = {
-				1.0f / vol_size.x,
-				1.0f / vol_size.y,
-				1.0f / vol_size.z,
-			},
-		};
-		skr_buffer_set(&scene->gi_const_buffer, &gi_data, sizeof(gi_buffer_data_t));
-		skr_renderer_set_global_buffer("GIBuffer", &scene->gi_const_buffer);
-		skr_renderer_set_global_tex("gi_sh_r", &scene->gi_sh_r);
-		skr_renderer_set_global_tex("gi_sh_g", &scene->gi_sh_g);
-		skr_renderer_set_global_tex("gi_sh_b", &scene->gi_sh_b);
-		skr_renderer_set_global_tex("gi_voxel", &scene->gi_voxel[1 - scene->gi_voxel_write]); // voxel read buffer
-	}
-
-	// Bind cubemap globally for cubemap irradiance shader
-	if (scene->cubemap_ready) {
-		skr_renderer_set_global_tex("environment_map", &scene->cubemap_texture);
-	}
-
 	// --- Shadow pass ---
 	// Shadow pass system buffer (orthographic from light's perspective)
 	su_system_buffer_t shadow_sys = {0};
@@ -1236,9 +882,38 @@ static void _scene_gi_render(scene_t* base, int32_t width, int32_t height, skr_r
 	skr_pass_submit  (&shadow_pass);
 	skr_render_list_clear(&scene->shadow_list);
 
-	// --- Main pass setup ---
 	skr_renderer_set_global_buffer("ShadowBuffer", &scene->shadow_buffer);
 	skr_renderer_set_global_tex   ("shadow_map",   &scene->shadow_map);
+
+	// --- GI: voxelize with this frame's shadows, then update the probes ---
+	{
+		float3 vol_size = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
+		gi_buffer_data_t gi_data = {
+			.gi_volume_min = scene->gi_volume_min,
+			.gi_intensity  = scene->gi_mode != gi_mode_cubemap ? scene->gi_intensity : 0.0f,
+			.gi_volume_inv = {
+				1.0f / vol_size.x,
+				1.0f / vol_size.y,
+				1.0f / vol_size.z,
+			},
+		};
+		skr_buffer_set(&scene->gi_const_buffer, &gi_data, sizeof(gi_buffer_data_t));
+		skr_renderer_set_global_buffer("GIBuffer", &scene->gi_const_buffer);
+		skr_renderer_set_global_buffer("gi_vox",   &scene->gi_vox);
+		skr_renderer_set_global_buffer("gi_occ",   &scene->gi_occ);
+		skr_renderer_set_global_tex("gi_sh_r", &scene->gi_sh_r);
+		skr_renderer_set_global_tex("gi_sh_g", &scene->gi_sh_g);
+		skr_renderer_set_global_tex("gi_sh_b", &scene->gi_sh_b);
+	}
+	if (scene->gi_mode != gi_mode_cubemap)
+		_gi_update(scene, floor_instance, model_transform, state);
+
+	// Bind cubemap globally for cubemap irradiance shader
+	if (scene->cubemap_ready) {
+		skr_renderer_set_global_tex("environment_map", &scene->cubemap_texture);
+	}
+
+	// --- Main pass setup ---
 
 	// Skybox
 	if (scene->cubemap_ready) {
@@ -1264,39 +939,6 @@ static void _scene_gi_render(scene_t* base, int32_t width, int32_t height, skr_r
 			int32_t shader_sets[] = { 0, 2, 3 };
 			su_gltf_add_to_render_list_shader(scene->model, ref_render_list, &model_transform, shader_sets[scene->gi_mode]);
 		}
-	}
-
-	// --- Slice visualization (shows active capture slab when stepping) ---
-	if (scene->gi_stepping) {
-		float3 vol_size  = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
-		float3 cell_size = {
-			vol_size.x / GI_GRID_SIZE,
-			vol_size.y / GI_GRID_SIZE,
-			vol_size.z / GI_GRID_SIZE,
-		};
-		// gi_frame was already incremented after the capture, so use -1 to
-		// show the slab that matches the capture preview image.
-		int32_t prev_frame = (scene->gi_frame - 1 + GI_CYCLE_LENGTH) % GI_CYCLE_LENGTH;
-		int32_t axis  = prev_frame / GI_GRID_SIZE;
-		int32_t layer = prev_frame % GI_GRID_SIZE;
-
-		float3 center = {
-			scene->gi_volume_min.x + vol_size.x * 0.5f,
-			scene->gi_volume_min.y + vol_size.y * 0.5f,
-			scene->gi_volume_min.z + vol_size.z * 0.5f,
-		};
-		float3 scale = vol_size;
-
-		if      (axis == 0) { center.x = scene->gi_volume_min.x + (layer + 0.5f) * cell_size.x; scale.x = cell_size.x; }
-		else if (axis == 1) { center.y = scene->gi_volume_min.y + (layer + 0.5f) * cell_size.y; scale.y = cell_size.y; }
-		else                { center.z = scene->gi_volume_min.z + (layer + 0.5f) * cell_size.z; scale.z = cell_size.z; }
-
-		float4x4 slice_world = float4x4_trs(
-			center,
-			float4_quat_from_euler((float3){0, 0, 0}),
-			scale
-		);
-		skr_render_list_add(ref_render_list, &scene->gi_slice_mesh, &scene->gi_slice_material, &slice_world, sizeof(float4x4), 1);
 	}
 
 	// --- Debug probe visualization ---
@@ -1330,33 +972,11 @@ static void _scene_gi_render(scene_t* base, int32_t width, int32_t height, skr_r
 		skr_render_list_add(ref_render_list, &scene->gi_debug_mesh, &scene->gi_debug_material, probe_data, sizeof(float4), total_probes);
 	}
 
-	// --- Voxel cube visualization ---
+	// --- Voxel view: eye rays marched from the volume's box ---
 	if (scene->gi_show_voxels) {
-		float3 vol_size  = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
-		float3 cell_size = {
-			vol_size.x / GI_GRID_SIZE,
-			vol_size.y / GI_GRID_SIZE,
-			vol_size.z / GI_GRID_SIZE,
-		};
-		skr_material_set_param(&scene->gi_debug_voxel_material, "cell_size", sksc_shader_var_float, 3, &cell_size);
-
-		int32_t total = GI_GRID_SIZE * GI_GRID_SIZE * GI_GRID_SIZE;
-		float4  voxel_data[GI_GRID_SIZE * GI_GRID_SIZE * GI_GRID_SIZE];
-		int32_t i = 0;
-
-		for (int32_t z = 0; z < GI_GRID_SIZE; z++) {
-			for (int32_t y = 0; y < GI_GRID_SIZE; y++) {
-				for (int32_t x = 0; x < GI_GRID_SIZE; x++) {
-					voxel_data[i++] = (float4){
-						scene->gi_volume_min.x + (x + 0.5f) * cell_size.x,
-						scene->gi_volume_min.y + (y + 0.5f) * cell_size.y,
-						scene->gi_volume_min.z + (z + 0.5f) * cell_size.z,
-						0,
-					};
-				}
-			}
-		}
-		skr_render_list_add(ref_render_list, &scene->gi_debug_voxel_mesh, &scene->gi_debug_voxel_material, voxel_data, sizeof(float4), total);
+		float3   center = float3_mul_s(float3_add(scene->gi_volume_min, scene->gi_volume_max), 0.5f);
+		float4x4 box    = float4x4_trs(center, (float4){0, 0, 0, 1}, float3_sub(scene->gi_volume_max, scene->gi_volume_min));
+		skr_render_list_add(ref_render_list, &scene->gi_debug_voxel_mesh, &scene->gi_debug_voxel_material, &box, sizeof(float4x4), 1);
 	}
 }
 
@@ -1544,15 +1164,9 @@ static void _scene_gi_render_ui(scene_t* base) {
 		igCombo_Str_arr("GI Mode", (int*)&scene->gi_mode, gi_modes, 3, 0);
 	}
 	if (scene->gi_mode != gi_mode_cubemap) {
-		const char* voxel_modes[] = { "Layer Scan", "Fast", "Fast Periodic" };
-		if (igCombo_Str_arr("Voxel Mode", &scene->gi_voxel_mode, voxel_modes, 3, 0)) {
-			scene->gi_frame    = 0;
-			scene->gi_stepping = false;
-			scene->gi_step_next = false;
-		}
 		igSliderFloat("Intensity", &scene->gi_intensity, 0.0f, 5.0f, "%.2f", 0);
-		igSliderFloat("SH Decay", &scene->gi_sh_decay, 0.9f, 0.999f, "%.3f", 0);
 		igSliderInt("Rays/Probe", &scene->gi_ray_count, 1, 32, "%d", 0);
+		igTextDisabled("%d-direction pattern over %d frames", scene->gi_ray_count * GI_HISTORY, GI_HISTORY);
 		igSliderFloat("Env Mip", &scene->gi_env_mip, 0.0f, 10.0f, "%.1f", 0);
 		igSliderFloat("Env Strength", &scene->gi_env_strength, 0.0f, 5.0f, "%.2f", 0);
 	}
@@ -1560,32 +1174,8 @@ static void _scene_gi_render_ui(scene_t* base) {
 	if (igCollapsingHeader_TreeNodeFlags("Debug", 0)) {
 		igCheckbox("Show Probes", &scene->gi_show_probes);
 		igCheckbox("Show Voxels", &scene->gi_show_voxels);
-		{
-			const char* modes[] = { "SH Irradiance", "Face Mask", "Raw L0", "SH Detail", "Voxel Radiance", "Voxel Opacity" };
-			igCombo_Str_arr("Debug Mode", &scene->gi_debug_mode, modes, 6, 0);
-		}
-
-		if (scene->gi_mode != gi_mode_cubemap && scene->gi_voxel_mode == 0) {
-			const char *axis_names[] = {"X", "Y", "Z"};
-			int32_t show_frame = (scene->gi_frame - 1 + GI_CYCLE_LENGTH) % GI_CYCLE_LENGTH;
-			int32_t axis  = show_frame / GI_GRID_SIZE;
-			int32_t layer = show_frame % GI_GRID_SIZE;
-			igText("Capture: %s layer %d", axis_names[axis], layer);
-
-			if (scene->gi_stepping) {
-				if (igButton("Next", (ImVec2){0, 0})) scene->gi_step_next = true;
-				igSameLine(0, 4);
-				if (igButton("Resume", (ImVec2){0, 0})) scene->gi_stepping = false;
-			} else {
-				if (igButton("Pause", (ImVec2){0, 0})) scene->gi_stepping = true;
-			}
-
-			ImVec2 avail    = igGetContentRegionAvail();
-			float  img_size = avail.x > 0 ? avail.x : 128;
-			igImage((ImTextureRef){._TexID = (ImTextureID)(uintptr_t)&scene->gi_capture_color},
-				(ImVec2){img_size, img_size},
-				(ImVec2){0, 0}, (ImVec2){1, 1});
-		}
+		const char* modes[] = { "SH Irradiance", "Raw L0", "SH Detail" };
+		igCombo_Str_arr("Probe View", &scene->gi_debug_mode, modes, 3, 0);
 	}
 
 	igSeparator();

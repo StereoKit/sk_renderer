@@ -104,8 +104,9 @@ psIn vs(vsIn input, skr_ids_t ids) {
 	output.uv        = (input.uv * tex_trans.zw) + tex_trans.xy;
 	output.color     = input.color * color;
 
-	// GI probe UVW (linear transform of world_pos, interpolates correctly)
-	output.gi_uvw = (world_pos - gi_volume_min) * gi_volume_inv;
+	// GI probe UVW, half a probe cell out along the normal, so trilinear
+	// blends the probes in front of the surface rather than those inside it
+	output.gi_uvw = (world_pos - gi_volume_min) * gi_volume_inv + normal * (0.5 / 32.0);
 
 	// Shadow map projection + ndotl (reused in PS for diffuse lighting)
 	float  ndotl = dot(normal, light_direction);

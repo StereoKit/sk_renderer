@@ -276,15 +276,12 @@ skshaderc_compile_assets(sk_renderer_test ${CMAKE_CURRENT_BINARY_DIR}/generated/
 	assets/shaders/pbr_gi.hlsl
 	assets/shaders/pbr_gi_vertex.hlsl
 	assets/shaders/pbr_cubemap.hlsl
-	assets/shaders/gi_accumulate.hlsl
-	assets/shaders/gi_capture.hlsl
-	assets/shaders/gi_clear.hlsl
 	assets/shaders/gi_debug.hlsl
 	assets/shaders/gi_debug_voxel.hlsl
-	assets/shaders/gi_propagate.hlsl
+	assets/shaders/gi_occupancy.hlsl
+	assets/shaders/gi_trace.hlsl
+	assets/shaders/gi_voxel_clear.hlsl
 	assets/shaders/gi_voxelize.hlsl
-	assets/shaders/gi_fast_voxelize.hlsl
-	assets/shaders/gi_voxel_to_sh.hlsl
 	assets/shaders/postfx_invert.hlsl
 	assets/shaders/postfx_depth_fog.hlsl
 	assets/shaders/postfx_depth_fog_ms.hlsl
