@@ -251,18 +251,27 @@ void _skr_tex_from_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout n
 	_skr_tex_layout_barrier(cmd, ref_tex, _skr_tex_take_entry(ref_tex), new_layout, dst_stage, dst_access);
 }
 
-// Ends an operation by putting the image back where every other operation expects it
-void _skr_tex_to_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout old_layout) {
-	if (old_layout == ref_tex->rest_layout) return;
+// Whatever uses an image at rest, which a barrier back to rest has to reach
+static void _skr_rest_scope(VkImageLayout rest, VkPipelineStageFlags* out_stage, VkAccessFlags* out_access) {
 	VkPipelineStageFlags stage  = _SKR_SHADER_STAGES;
 	VkAccessFlags        access = VK_ACCESS_SHADER_READ_BIT;
-	switch (ref_tex->rest_layout) {
+	switch (rest) {
 	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:         stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;                                        access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;                 break;
 	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT; access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; break;
 	case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:                  stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;                                                 access = 0;                                                                                          break;
 	case VK_IMAGE_LAYOUT_GENERAL:                                                                                                                         access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;                                     break;
 	default: break;
 	}
+	*out_stage  = stage;
+	*out_access = access;
+}
+
+// Ends an operation by putting the image back where every other operation expects it
+void _skr_tex_to_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout old_layout) {
+	if (old_layout == ref_tex->rest_layout) return;
+	VkPipelineStageFlags stage;
+	VkAccessFlags        access;
+	_skr_rest_scope(ref_tex->rest_layout, &stage, &access);
 	_skr_tex_layout_barrier(cmd, ref_tex, old_layout, ref_tex->rest_layout, stage, access);
 	ref_tex->needs_init = false;
 }
@@ -1268,75 +1277,71 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 
 // Caller (skr_tex_generate_mips) has already verified the format supports
 // BLIT_SRC/BLIT_DST and picked filter_mode based on SAMPLED_IMAGE_FILTER_LINEAR.
+static VkImageMemoryBarrier _skr_mip_barrier(const skr_tex_t* tex, uint32_t base_mip, uint32_t mip_count, VkImageLayout old_layout, VkImageLayout new_layout, VkAccessFlags src_access, VkAccessFlags dst_access) {
+	return (VkImageMemoryBarrier){
+		.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask       = src_access,
+		.dstAccessMask       = dst_access,
+		.oldLayout           = old_layout,
+		.newLayout           = new_layout,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image               = tex->image,
+		.subresourceRange    = { tex->aspect_mask, base_mip, mip_count, 0, tex->layer_count },
+	};
+}
+
+// One barrier per level: every level is staged up front, so each blit only
+// waits on the one before it
 static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, VkFilter filter_mode) {
 	_skr_cmd_ctx_t ctx   = _skr_cmd_acquire();
 	VkImageLayout  entry = _skr_tex_take_entry(ref_tex);
+	uint32_t       last  = (uint32_t)mip_levels - 1;
 
-	// Transition only mip 0 to TRANSFER_SRC — it has valid data that needs
-	// to be read. Higher mips may be in an inconsistent layout (e.g. after
-	// blit which transitions all mips but the render pass only touches mip
-	// 0). The loop handles each subsequent mip individually using UNDEFINED
-	// as old layout, which is valid regardless of actual layout.
-	_skr_transition_image_layout(ctx.cmd, ref_tex->image, ref_tex->aspect_mask,
-		0, 1, ref_tex->layer_count,
-		entry, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		_tex_to_src_stage(ref_tex, entry), VK_PIPELINE_STAGE_TRANSFER_BIT,
-		_layout_to_access_flags(entry),      VK_ACCESS_TRANSFER_READ_BIT);
+	// The levels being overwritten share mip 0's source scope, so they also wait for earlier reads
+	VkImageMemoryBarrier begin[2] = {
+		_skr_mip_barrier(ref_tex, 0, 1,    entry,                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _layout_to_access_flags(entry), VK_ACCESS_TRANSFER_READ_BIT),
+		_skr_mip_barrier(ref_tex, 1, last, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,                              VK_ACCESS_TRANSFER_WRITE_BIT),
+	};
+	vkCmdPipelineBarrier(ctx.cmd, _tex_to_src_stage(ref_tex, entry), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, begin);
 
-	// Generate each mip level by blitting from the previous level
 	int32_t mip_width  = ref_tex->size.x;
 	int32_t mip_height = ref_tex->size.y;
 	int32_t mip_depth  = ref_tex->size.z;
+	for (uint32_t i = 1; i <= last; i++) {
+		int32_t next_width  = mip_width  > 1 ? mip_width  / 2 : 1;
+		int32_t next_height = mip_height > 1 ? mip_height / 2 : 1;
+		int32_t next_depth  = mip_depth  > 1 ? mip_depth  / 2 : 1;
 
-	for (int32_t i = 1; i < mip_levels; i++) {
-		int32_t next_mip_width  = mip_width  > 1 ? mip_width  / 2 : 1;
-		int32_t next_mip_height = mip_height > 1 ? mip_height / 2 : 1;
-		int32_t next_mip_depth  = mip_depth  > 1 ? mip_depth  / 2 : 1;
-
-		// Transition mip i from UNDEFINED to TRANSFER_DST_OPTIMAL
-		_skr_transition_image_layout(ctx.cmd, ref_tex->image, ref_tex->aspect_mask, i, 1, ref_tex->layer_count,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			0, VK_ACCESS_TRANSFER_WRITE_BIT);
-
-		// Blit from mip i-1 to mip i (for all layers)
 		VkImageBlit blit = {
-			.srcSubresource = {
-				.aspectMask     = ref_tex->aspect_mask,
-				.mipLevel       = i - 1,
-				.baseArrayLayer = 0,
-				.layerCount     = ref_tex->layer_count,
-			},
-			.srcOffsets[0] = {0, 0, 0},
-			.srcOffsets[1] = {mip_width, mip_height, mip_depth},
-			.dstSubresource = {
-				.aspectMask     = ref_tex->aspect_mask,
-				.mipLevel       = i,
-				.baseArrayLayer = 0,
-				.layerCount     = ref_tex->layer_count,
-			},
-			.dstOffsets[0] = {0, 0, 0},
-			.dstOffsets[1] = {next_mip_width, next_mip_height, next_mip_depth},
+			.srcSubresource = { ref_tex->aspect_mask, i - 1, 0, ref_tex->layer_count },
+			.srcOffsets[1]  = { mip_width, mip_height, mip_depth },
+			.dstSubresource = { ref_tex->aspect_mask, i,     0, ref_tex->layer_count },
+			.dstOffsets[1]  = { next_width, next_height, next_depth },
 		};
-
 		vkCmdBlitImage(ctx.cmd,
 			ref_tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 			ref_tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			1, &blit, filter_mode);
 
-		// Transition mip i from TRANSFER_DST to TRANSFER_SRC for next iteration
-		_skr_transition_image_layout(ctx.cmd, ref_tex->image, ref_tex->aspect_mask, i, 1, ref_tex->layer_count,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-
-		mip_width  = next_mip_width;
-		mip_height = next_mip_height;
-		mip_depth  = next_mip_depth;
+		if (i < last) {
+			VkImageMemoryBarrier to_src = _skr_mip_barrier(ref_tex, i, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+			vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
+		}
+		mip_width  = next_width;
+		mip_height = next_height;
+		mip_depth  = next_depth;
 	}
 
-	// Transition back to shader read layout (automatic system handles this)
-	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	// The last level was only written, so it goes to rest straight from DST
+	VkPipelineStageFlags rest_stage;
+	VkAccessFlags        rest_access;
+	_skr_rest_scope(ref_tex->rest_layout, &rest_stage, &rest_access);
+	VkImageMemoryBarrier end[2] = {
+		_skr_mip_barrier(ref_tex, 0,    last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ref_tex->rest_layout, VK_ACCESS_TRANSFER_READ_BIT,  rest_access),
+		_skr_mip_barrier(ref_tex, last, 1,    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ref_tex->rest_layout, VK_ACCESS_TRANSFER_WRITE_BIT, rest_access),
+	};
+	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, rest_stage, 0, 0, NULL, 0, NULL, 2, end);
 
 	_skr_cmd_release(ctx.cmd);
 }
