@@ -414,11 +414,11 @@ void skr_buffer_set(skr_buffer_t* ref_buffer, const void* data, uint32_t size_by
 	ref_buffer->uid    = next->uid;
 }
 
-void skr_buffer_get(const skr_buffer_t *buffer, void *ref_buffer, uint32_t buffer_size) {
+void skr_buffer_peek(const skr_buffer_t *buffer, void *ref_buffer, uint32_t buffer_size) {
 	if (!buffer || !ref_buffer) return;
 
 	if (!(buffer->use & skr_use_dynamic)) {
-		skr_log(skr_log_critical, "skr_buffer_get only supports dynamic buffers");
+		skr_log(skr_log_critical, "skr_buffer_peek only supports dynamic buffers");
 		return;
 	}
 

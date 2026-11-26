@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
 	qsort(gpu_ns, (size_t)count, sizeof(uint64_t), _cmp_u64);
 
 	uint8_t* data = (uint8_t*)malloc(bytes);
-	skr_buffer_get(&blocks, data, bytes);
+	skr_buffer_peek(&blocks, data, bytes);
 	uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a
 	for (uint32_t i = 0; i < bytes; i++) hash = (hash ^ data[i]) * 0x100000001b3ull;
 

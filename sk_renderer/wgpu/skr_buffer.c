@@ -178,7 +178,7 @@ static void _skr_on_map(WGPUMapAsyncStatus status, WGPUStringView message, void*
 // Synchronous GPU->CPU read. Fine on native for tools/tests; on web this
 // blocks and is a hard error by contract — use skr_tex_readback-style
 // pollable paths instead.
-void skr_buffer_get(const skr_buffer_t* buffer, void* ref_buffer, uint32_t buffer_size) {
+void skr_buffer_peek(const skr_buffer_t* buffer, void* ref_buffer, uint32_t buffer_size) {
 	if (buffer == NULL || buffer->buffer == NULL || ref_buffer == NULL) return;
 	if (buffer_size > buffer->size) buffer_size = buffer->size;
 	uint64_t copy_size = (buffer_size + 3) & ~3ull;
@@ -207,7 +207,7 @@ void skr_buffer_get(const skr_buffer_t* buffer, void* ref_buffer, uint32_t buffe
 		if (mapped) memcpy(ref_buffer, mapped, buffer_size);
 		wgpuBufferUnmap(staging);
 	} else {
-		skr_log(skr_log_warning, "skr_buffer_get: map failed (%d)", (int)ctx.status);
+		skr_log(skr_log_warning, "skr_buffer_peek: map failed (%d)", (int)ctx.status);
 	}
 	wgpuBufferRelease(staging);
 }

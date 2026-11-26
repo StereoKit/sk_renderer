@@ -773,7 +773,7 @@ SKR_API skr_err_          skr_buffer_create                (const void *opt_data
 SKR_API void              skr_buffer_destroy               (      skr_buffer_t* ref_buffer);  // Safe while queued or in-flight frames still use it, no wait needed. It frees once they finish
 SKR_API bool              skr_buffer_is_valid              (const skr_buffer_t*     buffer);
 SKR_API void              skr_buffer_set                   (      skr_buffer_t* ref_buffer, const void *data, uint32_t size_bytes);
-SKR_API void              skr_buffer_get                   (const skr_buffer_t*     buffer, void *ref_buffer, uint32_t buffer_size);
+SKR_API void              skr_buffer_peek                  (const skr_buffer_t*     buffer, void *ref_buffer, uint32_t buffer_size);  // Copies out a dynamic buffer's contents without waiting: wait on the future of whatever wrote it first. WebGPU waits itself, so it's native only there
 SKR_API uint32_t          skr_buffer_get_size              (const skr_buffer_t*     buffer);
 SKR_API void              skr_buffer_set_name              (      skr_buffer_t* ref_buffer, const char* name);
 SKR_API skr_err_          skr_buffer_readback              (const skr_buffer_t*     buffer, skr_buffer_readback_t* out_readback);

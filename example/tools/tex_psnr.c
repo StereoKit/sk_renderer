@@ -77,7 +77,7 @@ double tex_psnr(const skr_tex_t* reference, const skr_tex_t* compressed) {
 		skr_buffer_destroy(&partials);
 		return -1.0;
 	}
-	skr_buffer_get(&partials, sums, groups * sizeof(float));
+	skr_buffer_peek(&partials, sums, groups * sizeof(float));
 	skr_buffer_destroy(&partials);
 
 	double sse = 0.0;

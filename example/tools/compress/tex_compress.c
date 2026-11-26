@@ -83,7 +83,7 @@ uint8_t* tex_compress_readback(skr_tex_t* source, tex_compress_fmt_ format, int3
 
 	uint8_t* result = queued ? (uint8_t*)malloc(bytes) : NULL;
 	if (result) {
-		skr_buffer_get(&blocks, result, bytes);
+		skr_buffer_peek(&blocks, result, bytes);
 		*out_size = (int32_t)bytes;
 	}
 	skr_buffer_destroy(&blocks);
