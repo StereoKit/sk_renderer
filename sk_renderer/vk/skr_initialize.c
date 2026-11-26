@@ -249,7 +249,12 @@ static void _skr_register_internal_requests(void) {
 	_skr_ext_request(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
 #endif
 #ifdef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
-	_skr_ext_request(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+	skr_vk_request(&(skr_vk_request_t){
+		.name                   = "android_hardware_buffer",
+		.device_extensions      = (const char*[]){ VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+		                                           VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME },
+		.device_extension_count = 2,
+	});
 #endif
 
 	// On-tile depth resolve so postfx reads 1x depth under MSAA. SAMPLE_ZERO
@@ -1473,7 +1478,7 @@ bool skr_init(skr_settings_t settings) {
 	_skr_vk.has_external_memory_win32   = skr_vk_request_enabled(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
 #endif
 #ifdef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
-	_skr_vk.has_android_hardware_buffer = skr_vk_request_enabled(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+	_skr_vk.has_android_hardware_buffer = skr_vk_request_enabled("android_hardware_buffer");
 #endif
 	bool has_swapchain          = skr_vk_request_enabled(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 	bool has_image_format_list  = skr_vk_request_enabled(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);

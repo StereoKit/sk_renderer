@@ -361,6 +361,12 @@ static bool _skr_surface_create_swapchain(VkDevice device, VkPhysicalDevice phys
 	if (capabilities.maxImageCount > 0 && image_count > capabilities.maxImageCount)
 		image_count = capabilities.maxImageCount;
 
+	// Android's flat surfaces offer only INHERIT
+	const VkCompositeAlphaFlagBitsKHR alpha_order[] = { VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR };
+	VkCompositeAlphaFlagBitsKHR       composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+	for (int32_t i = 3; i >= 0; i--)
+		if (capabilities.supportedCompositeAlpha & alpha_order[i]) composite_alpha = alpha_order[i];
+
 	// Create swapchain
 	VkSwapchainCreateInfoKHR swapchain_info = {
 		.sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -374,7 +380,7 @@ static bool _skr_surface_create_swapchain(VkDevice device, VkPhysicalDevice phys
 		.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
 		.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
 		.preTransform     = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
-		.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+		.compositeAlpha   = composite_alpha,
 		.presentMode      = present_mode,
 		.clipped          = VK_TRUE,
 		.oldSwapchain     = old_swapchain,
