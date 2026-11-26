@@ -9,69 +9,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 // Format block info — backend-independent data, mirrors the Vulkan table
 
-void skr_tex_fmt_block_info(skr_tex_fmt_ format, uint32_t* opt_out_block_width, uint32_t* opt_out_block_height, uint32_t* opt_out_bytes_per_block) {
-	uint32_t w = 1, h = 1, bytes = 4;
-	switch (format) {
-		case skr_tex_fmt_rgba32_srgb: case skr_tex_fmt_rgba32:
-		case skr_tex_fmt_bgra32_srgb: case skr_tex_fmt_bgra32:
-		case skr_tex_fmt_rg11b10uf:   case skr_tex_fmt_rgb10a2: case skr_tex_fmt_rgb9e5uf:
-		case skr_tex_fmt_r32ui:       case skr_tex_fmt_r32si:   case skr_tex_fmt_r32f:
-		case skr_tex_fmt_depth32:     case skr_tex_fmt_depth24s8:
-			bytes = 4; break;
-
-		case skr_tex_fmt_rgba64un: case skr_tex_fmt_rgba64sn: case skr_tex_fmt_rgba64ui:
-		case skr_tex_fmt_rgba64si: case skr_tex_fmt_rgba64f:
-			bytes = 8; break;
-
-		case skr_tex_fmt_rgba128f:  bytes = 16; break;
-
-		case skr_tex_fmt_r8: case skr_tex_fmt_r8sn: case skr_tex_fmt_r8ui:
-		case skr_tex_fmt_r8si: case skr_tex_fmt_r8_srgb:
-			bytes = 1; break;
-
-		case skr_tex_fmt_r8g8: case skr_tex_fmt_r16: case skr_tex_fmt_r16sn:
-		case skr_tex_fmt_r16ui: case skr_tex_fmt_r16si: case skr_tex_fmt_r16f:
-		case skr_tex_fmt_depth16:
-			bytes = 2; break;
-
-		case skr_tex_fmt_depth16s8: bytes = 4; break; // stored as depth24s8 here
-		case skr_tex_fmt_depth32s8: bytes = 5; break;
-
-		case skr_tex_fmt_bc1_rgb_srgb: case skr_tex_fmt_bc1_rgb:
-		case skr_tex_fmt_bc1_rgba_srgb: case skr_tex_fmt_bc1_rgba:
-		case skr_tex_fmt_bc4_r: case skr_tex_fmt_bc4_rsn:
-		case skr_tex_fmt_etc1_rgb: case skr_tex_fmt_etc1_rgb_srgb:
-		case skr_tex_fmt_etc2_r11:
-			w = 4; h = 4; bytes = 8; break;
-
-		case skr_tex_fmt_bc2_rgba_srgb: case skr_tex_fmt_bc2_rgba:
-		case skr_tex_fmt_bc3_rgba_srgb: case skr_tex_fmt_bc3_rgba:
-		case skr_tex_fmt_bc5_rg: case skr_tex_fmt_bc5_rgsn:
-		case skr_tex_fmt_bc6h_rgbuf: case skr_tex_fmt_bc6h_rgbf:
-		case skr_tex_fmt_bc7_rgba_srgb: case skr_tex_fmt_bc7_rgba:
-		case skr_tex_fmt_etc2_rgba_srgb: case skr_tex_fmt_etc2_rgba:
-		case skr_tex_fmt_etc2_rg11:
-		case skr_tex_fmt_astc4x4_rgba_srgb: case skr_tex_fmt_astc4x4_rgba:
-			w = 4; h = 4; bytes = 16; break;
-
-		case skr_tex_fmt_astc6x6_rgba_srgb: case skr_tex_fmt_astc6x6_rgba:
-			w = 6; h = 6; bytes = 16; break;
-
-		case skr_tex_fmt_astc8x8_rgba_hdr:
-			w = 8; h = 8; bytes = 16; break;
-
-		// YUV 4:2:0 footprint per 2x2 region, mirroring the Vulkan table; WebGPU
-		// has no YUV format so creation still refuses these.
-		case skr_tex_fmt_nv12:
-		case skr_tex_fmt_yuv420p: w = 2; h = 2; bytes = 6;  break;
-		case skr_tex_fmt_p010:    w = 2; h = 2; bytes = 12; break;
-
-		default: break; // unsupported formats report 1x1x4; creation refuses them anyway
-	}
-	if (opt_out_block_width)     *opt_out_block_width     = w;
-	if (opt_out_block_height)    *opt_out_block_height    = h;
-	if (opt_out_bytes_per_block) *opt_out_bytes_per_block = bytes;
-}
 
 ///////////////////////////////////////////////////////////////////////////////
 // Samplers
@@ -921,43 +858,8 @@ bool skr_tex_fmt_is_supported(skr_tex_fmt_ format, skr_tex_flags_ flags, int32_t
 ///////////////////////////////////////////////////////////////////////////////
 // Mip math — backend-independent, mirrors the Vulkan implementations
 
-uint32_t skr_tex_calc_mip_count(skr_vec3i_t size) {
-	int32_t max_dim = size.x > size.y ? size.x : size.y;
-	if (size.z > max_dim) max_dim = size.z;
-	if (max_dim < 1) return 0;
 
-	uint32_t count = 1;
-	while (max_dim > 1) {
-		max_dim >>= 1;
-		count++;
-	}
-	return count;
-}
 
-skr_vec3i_t skr_tex_calc_mip_dimensions(skr_vec3i_t base_size, uint32_t mip_level) {
-	skr_vec3i_t result = {
-		.x = base_size.x >> mip_level,
-		.y = base_size.y >> mip_level,
-		.z = base_size.z >> mip_level,
-	};
-	if (result.x < 1) result.x = 1;
-	if (result.y < 1) result.y = 1;
-	if (result.z < 1) result.z = 1;
-	return result;
-}
-
-uint64_t skr_tex_calc_mip_size(skr_tex_fmt_ format, skr_vec3i_t base_size, uint32_t mip_level) {
-	skr_vec3i_t mip_size = skr_tex_calc_mip_dimensions(base_size, mip_level);
-
-	uint32_t block_w, block_h, block_bytes;
-	skr_tex_fmt_block_info(format, &block_w, &block_h, &block_bytes);
-	if (block_w == 0 || block_h == 0) return 0;
-
-	uint64_t blocks_x = (mip_size.x + block_w - 1) / block_w;
-	uint64_t blocks_y = (mip_size.y + block_h - 1) / block_h;
-
-	return blocks_x * blocks_y * mip_size.z * block_bytes;
-}
 
 ///////////////////////////////////////////////////////////////////////////////
 
