@@ -10,7 +10,8 @@
 #ifndef GI_VOXEL_HLSLI
 #define GI_VOXEL_HLSLI
 
-#define GI_VOX       64u // per axis, a multiple of 64; scene_gi.c's GI_VOXELS matches
+#define GI_VOX_SHIFT 6u                    // 64 voxels per axis, at least 6; scene_gi.c's GI_VOXELS matches
+#define GI_VOX       (1u << GI_VOX_SHIFT)
 #define GI_BRICKS    (GI_VOX / 4u)
 #define GI_OCC_T1    (GI_VOX / 16u) // texels per axis of levels 1 and 2
 #define GI_OCC_T2    (GI_VOX / 64u)
@@ -24,12 +25,13 @@ uint gi_vox_index(uint3 v) {
 	return ((b.x + GI_BRICKS * (b.y + GI_BRICKS * b.z)) << 6) | (s.x + 4u * s.y + 16u * s.z);
 }
 
-// Word holding cell `c` of level `lvl`, in that level's cell units
+// Word holding cell `c` of level `lvl`, in that level's cell units. Rows are
+// powers of two, so shifts rather than multiplies, on every march step.
 uint gi_occ_word(uint lvl, uint3 c) {
 	uint3 t    = c >> 2;
-	uint  dim  = GI_VOX >> (2u * lvl + 2u);
+	uint  row  = GI_VOX_SHIFT - 2u - 2u * lvl;
 	uint  base = lvl == 0u ? 0u : (lvl == 1u ? GI_OCC_L1 : GI_OCC_L2);
-	return base + (t.x + dim * (t.y + dim * t.z)) * 2u + ((c.z & 3u) >> 1);
+	return base + ((t.x | (t.y << row) | (t.z << (2u * row))) << 1) + ((c.z & 3u) >> 1);
 }
 uint gi_occ_bit(uint3 c) {
 	uint3 s = c & 3u;

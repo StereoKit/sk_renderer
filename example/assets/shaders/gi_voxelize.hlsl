@@ -88,17 +88,14 @@ float4 ps(psIn input) : SV_TARGET {
 	int3 v = int3(floor((input.world - gi_volume_min) * gi_volume_inv * (float)GI_VOX));
 	if (any(asuint(v) >= GI_VOX)) discard;
 
+	// A voxel wants averages, not detail: one filtered shadow tap, and albedo
+	// from the 8x8 mip, which also stays in cache across fragments
 	float3 n      = normalize(input.normal);
 	float  ndotl  = dot(n, light_direction);
-	float  shadow = 0;
-	if (ndotl > 0) {
-		[unroll] for (int y = -1; y <= 1; y++) {
-			[unroll] for (int x = -1; x <= 1; x++)
-				shadow += shadow_map.SampleCmpLevelZero(shadow_map_sampler, input.shadow_uv.xy + float2(x, y) * shadow_pixel_size, input.shadow_uv.z);
-		}
-		shadow *= 1.0 / 9.0;
-	}
-	float3 albedo = albedo_tex.Sample(albedo_tex_s, input.uv).rgb * input.color.rgb;
+	float  shadow = ndotl > 0 ? shadow_map.SampleCmpLevelZero(shadow_map_sampler, input.shadow_uv.xy, input.shadow_uv.z) : 0;
+	uint   width, height, mips;
+	albedo_tex.GetDimensions(0, width, height, mips);
+	float3 albedo = albedo_tex.SampleLevel(albedo_tex_s, input.uv, max((float)mips - 4.0, 0.0)).rgb * input.color.rgb;
 	float3 lit    = albedo * light_color * saturate(ndotl) * shadow;
 
 	// The max keeps one fragment whole; face bits gather over all of them, so

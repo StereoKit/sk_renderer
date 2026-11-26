@@ -56,15 +56,7 @@ SamplerState albedo_tex_s : register(s1);
 Texture2D    emission_tex   : register(t0);
 SamplerState emission_tex_s : register(s0);
 
-// GI SH probe textures (3D, one per color channel, 4 SH coefficients each)
-Texture3D<float4> gi_sh_r   : register(t6);
-SamplerState      gi_sh_r_s : register(s6);
-
-Texture3D<float4> gi_sh_g   : register(t7);
-SamplerState      gi_sh_g_s : register(s7);
-
-Texture3D<float4> gi_sh_b   : register(t8);
-SamplerState      gi_sh_b_s : register(s8);
+#include "gi_probe.hlsli"
 
 // Shadow map (t14/s14)
 Texture2D              shadow_map         : register(t14);
@@ -83,7 +75,7 @@ struct vsIn {
 
 struct psIn {
 	float4 pos        : SV_POSITION;
-	float3 sh_norm    : NORMAL0;    // 1.02333 * normal.yzx (SH L1 basis, pre-scaled)
+	float3 normal     : NORMAL0;
 	float2 uv         : TEXCOORD0;
 	float4 color      : COLOR0;
 	float3 gi_uvw     : TEXCOORD1;  // pre-computed GI probe UVW
@@ -100,7 +92,7 @@ psIn vs(vsIn input, skr_ids_t ids) {
 	float3 world_pos = mul(float4(input.pos, 1), inst[ids.inst].world).xyz;
 	float3 normal    = normalize(mul(float4(input.norm, 0), inst[ids.inst].world).xyz);
 	output.pos       = mul(float4(world_pos, 1), viewproj[ids.view]);
-	output.sh_norm   = 1.02333 * normal.yzx;
+	output.normal    = normal;
 	output.uv        = (input.uv * tex_trans.zw) + tex_trans.xy;
 	output.color     = input.color * color;
 
@@ -146,13 +138,7 @@ float4 ps(psIn input) : SV_TARGET {
 	float3 emissive = emission_tex.Sample(emission_tex_s, input.uv).rgb * emission_factor.rgb;
 
 	// GI probe irradiance (UVW pre-computed in VS)
-	float3 uvw = saturate(input.gi_uvw);
-	float4 shr = gi_sh_r.SampleLevel(gi_sh_r_s, uvw, 0);
-	float4 shg = gi_sh_g.SampleLevel(gi_sh_g_s, uvw, 0);
-	float4 shb = gi_sh_b.SampleLevel(gi_sh_b_s, uvw, 0);
-
-	float4 sh_basis = float4(0.88623, input.sh_norm);
-	float3 irradiance = max(float3(0, 0, 0), float3(dot(shr, sh_basis), dot(shg, sh_basis), dot(shb, sh_basis))) * gi_intensity;
+	float3 irradiance = gi_probe_irradiance(saturate(input.gi_uvw), normalize(input.normal)) * gi_intensity;
 
 	// Shadow (ndotl from VS via shadow_uv.w)
 	float ndotl  = input.shadow_uv.w;

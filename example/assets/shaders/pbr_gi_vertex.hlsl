@@ -56,15 +56,7 @@ SamplerState albedo_tex_s : register(s1);
 Texture2D    emission_tex   : register(t0);
 SamplerState emission_tex_s : register(s0);
 
-// GI SH probe textures (3D, one per color channel, 4 SH coefficients each)
-Texture3D<float4> gi_sh_r   : register(t6);
-SamplerState      gi_sh_r_s : register(s6);
-
-Texture3D<float4> gi_sh_g   : register(t7);
-SamplerState      gi_sh_g_s : register(s7);
-
-Texture3D<float4> gi_sh_b   : register(t8);
-SamplerState      gi_sh_b_s : register(s8);
+#include "gi_probe.hlsli"
 
 // Shadow map (t14/s14)
 Texture2D              shadow_map         : register(t14);
@@ -104,17 +96,7 @@ psIn vs(vsIn input, skr_ids_t ids) {
 
 	// GI probe sampling (per-vertex), half a probe cell out along the normal
 	float3 uvw = saturate((world_pos - gi_volume_min) * gi_volume_inv + normal * (0.5 / 32.0));
-	float4 shr = gi_sh_r.SampleLevel(gi_sh_r_s, uvw, 0);
-	float4 shg = gi_sh_g.SampleLevel(gi_sh_g_s, uvw, 0);
-	float4 shb = gi_sh_b.SampleLevel(gi_sh_b_s, uvw, 0);
-
-	float3 sh_norm  = 1.02333 * normal.yzx;
-	float4 sh_basis = float4(0.88623, sh_norm);
-	output.gi_irradiance = max(float3(0, 0, 0), float3(
-		dot(shr, sh_basis),
-		dot(shg, sh_basis),
-		dot(shb, sh_basis)
-	)) * gi_intensity;
+	output.gi_irradiance = gi_probe_irradiance(uvw, normal) * gi_intensity;
 
 	// Shadow map projection + ndotl (reused in PS for diffuse lighting)
 	float  ndotl = dot(normal, light_direction);

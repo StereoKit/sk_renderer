@@ -16,11 +16,11 @@ StructuredBuffer<uint>    gi_vox        : register(t0);
 StructuredBuffer<uint>    gi_occ        : register(t1);
 TextureCube<float4>       env_cubemap   : register(t2);
 SamplerState              env_cubemap_s : register(s2);
-RWTexture3D<float4>       sh_r          : register(u0);
-RWTexture3D<float4>       sh_g          : register(u1);
-RWTexture3D<float4>       sh_b          : register(u2);
-RWStructuredBuffer<uint2> gi_hist       : register(u3); // (probe * history + slot) * 3 + channel, 4 x fp16
-RWStructuredBuffer<int4>  gi_sum        : register(u4); // probe * 3 + channel
+// Published as gi_probe.hlsli reads it
+[[vk::image_format("rgba16f")]] RWTexture3D<float4> gi_l0  : register(u0);
+[[vk::image_format("rgba8")]]   RWTexture3D<float4> gi_dir : register(u1);
+RWStructuredBuffer<uint>  gi_hist       : register(u3); // (probe * history + slot) * 3 + word, 2 x fp16 a word
+RWStructuredBuffer<int2>  gi_sum        : register(u4); // probe * 3 + word, the words' fixed-point sums
 
 #include "gi_voxel.hlsli"
 
@@ -32,7 +32,7 @@ float  env_strength;
 float3 vox_per_m;    // voxels per meter on each axis
 
 #define MAX_RADIANCE 4.0
-#define FIX          65536.0 // |coefficient| <= ~25, times 65536 * 32 slots stays inside int32
+#define FIX          65536.0 // |value| <= ~25, times 65536 * 32 slots stays inside int32
 #define PROBE_DIM    32u
 
 float3 _fib_dir(uint index, uint total) {
@@ -43,9 +43,10 @@ float3 _fib_dir(uint index, uint total) {
 	return float3(r * cos(phi), r * sin(phi), z);
 }
 
-uint2  _pack4  (float4 v) { return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16)); }
-float4 _unpack4(uint2  p) { return float4(f16tof32(p.x), f16tof32(p.x >> 16), f16tof32(p.y), f16tof32(p.y >> 16)); }
-int4   _fix    (uint2  p) { return int4(round(_unpack4(p) * FIX)); }
+#define GI_DIR_RANGE 1.7320508 // gi_probe.hlsli decodes with the same
+
+uint _pack2(float2 v) { return f32tof16(v.x) | (f32tof16(v.y) << 16); }
+int2 _fix  (uint   p) { return int2(round(float2(f16tof32(p), f16tof32(p >> 16)) * FIX)); }
 
 // A group is a 4^3 block of probes (x) times SPLIT ray subsets (y). One thread
 // per probe left too few waves to hide each march step's dependent load;
@@ -98,24 +99,29 @@ void cs(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 		seen += g_seen[j][lane];
 	}
 
-	// This slot's SH estimate over the directions that saw the room
-	float w  = seen > 0u ? 12.56637 / (float)seen : 0.0;
-	uint2 er = _pack4(cr * w), eg = _pack4(cg * w), eb = _pack4(cb * w);
+	// This slot's estimate over the directions that saw the room, in the form
+	// gi_probe.hlsli reads: L0 color and the luminance L1 vector. Both are
+	// linear, so their mean over the slots is exact.
+	float  w   = seen > 0u ? 12.56637 / (float)seen : 0.0;
+	float4 lum = cr * 0.2126 + cg * 0.7152 + cb * 0.0722; // SH order: L0, y, z, x
+	float3 l0  = float3(cr.x, cg.x, cb.x) * w;
+	float3 l1  = lum.wyz * w;
+	uint3  e   = uint3(_pack2(l0.rg), _pack2(float2(l0.b, l1.x)), _pack2(l1.yz));
 
 	uint h3 = (probe * history + slot) * 3u;
 	uint s3 = probe * 3u;
-	int4 sr = gi_sum[s3 + 0u] + _fix(er) - _fix(gi_hist[h3 + 0u]);
-	int4 sg = gi_sum[s3 + 1u] + _fix(eg) - _fix(gi_hist[h3 + 1u]);
-	int4 sb = gi_sum[s3 + 2u] + _fix(eb) - _fix(gi_hist[h3 + 2u]);
-	gi_hist[h3 + 0u] = er;
-	gi_hist[h3 + 1u] = eg;
-	gi_hist[h3 + 2u] = eb;
-	gi_sum [s3 + 0u] = sr;
-	gi_sum [s3 + 1u] = sg;
-	gi_sum [s3 + 2u] = sb;
+	int2 sum[3];
+	[unroll] for (uint k = 0u; k < 3u; k++) {
+		sum[k] = gi_sum[s3 + k] + _fix(e[k]) - _fix(gi_hist[h3 + k]);
+		gi_hist[h3 + k] = e[k];
+		gi_sum [s3 + k] = sum[k];
+	}
 
-	float inv = 1.0 / (FIX * (float)history);
-	sh_r[id] = float4(sr) * inv;
-	sh_g[id] = float4(sg) * inv;
-	sh_b[id] = float4(sb) * inv;
+	float  inv  = 1.0 / (FIX * (float)history);
+	float3 m0   = float3(sum[0], sum[1].x) * inv;
+	float3 m1   = float3(sum[1].y, sum[2]) * inv;
+	float  lum0 = dot(m0, float3(0.2126, 0.7152, 0.0722));
+	float3 dir  = lum0 > 1e-6 ? m1 / lum0 : 0;
+	gi_l0 [id] = float4(max(m0, 0), 0);
+	gi_dir[id] = float4(saturate(dir * (0.5 / GI_DIR_RANGE) + 0.5), 1);
 }
