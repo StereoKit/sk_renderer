@@ -258,6 +258,9 @@ if(NOT SKR_USE_WEBGPU)
 		sk_renderer/vk/skr_mesh.c
 		sk_renderer/vk/skr_render_list.c
 		sk_renderer/vk/skr_texture.c
+		sk_renderer/vk/skr_tex_mips.c
+		sk_renderer/vk/skr_tex_import.c
+		sk_renderer/vk/skr_sampler.c
 		sk_renderer/vk/skr_scratch.h
 		sk_renderer/vk/skr_scratch.c
 		sk_renderer/vk/skr_transient.h
