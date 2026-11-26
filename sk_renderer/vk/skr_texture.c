@@ -62,6 +62,7 @@ skr_err_ _skr_ycbcr_create(
 	VkResult vr = vkCreateSamplerYcbcrConversion(_skr_vk.device, &ycbcr_create, NULL, out_conversion);
 	if (vr != VK_SUCCESS) {
 		skr_log(skr_log_critical, "_skr_ycbcr_create: vkCreateSamplerYcbcrConversion failed: 0x%X", (uint32_t)vr);
+		*out_conversion = VK_NULL_HANDLE;
 		return skr_err_device_error;
 	}
 

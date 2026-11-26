@@ -155,8 +155,139 @@ skr_err_ skr_tex_update_external(skr_tex_t* ref_tex, skr_tex_external_update_t u
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Explicit external texture functions
+// Memory imports: GL, DMA-BUF and Android hardware buffers
 ///////////////////////////////////////////////////////////////////////////////
+
+// What one import path brings: the image it describes, the memory it hands
+// over, and how to view and sample the result
+typedef struct {
+	const char*                   caller;          // for logs
+	VkImageCreateInfo             image;           // its pNext chain built by the caller
+	const void*                   memory_import;   // VkImport*Info chain for vkAllocateMemory
+	bool                          dedicated;
+	uint32_t                      memory_type_bits; // 0 = the image's own requirements
+	VkDeviceSize                  allocation_size;  // 0 = the image's own requirements
+	VkDeviceSize                  memory_offset;
+	VkImageViewType               view_type;
+	VkImageAspectFlags            aspect_mask;
+	bool                          ycbcr;
+	const void*                   ycbcr_pnext;      // VkExternalFormatANDROID for an opaque format
+	VkSamplerYcbcrModelConversion ycbcr_model;
+	VkSamplerYcbcrRange           ycbcr_range;
+	VkComponentMapping            ycbcr_components;
+	VkChromaLocation              ycbcr_x_chroma;
+	VkChromaLocation              ycbcr_y_chroma;
+	skr_tex_fmt_                  format;
+	skr_tex_flags_                flags;
+	skr_tex_sampler_t             sampler;
+} _skr_tex_import_t;
+
+// Frees whatever a failed import created, newest first
+static void _skr_tex_import_undo(skr_tex_t* ref_tex) {
+	if (ref_tex->view             != VK_NULL_HANDLE) vkDestroyImageView             (_skr_vk.device, ref_tex->view,             NULL);
+	if (ref_tex->ycbcr_sampler    != VK_NULL_HANDLE) vkDestroySampler               (_skr_vk.device, ref_tex->ycbcr_sampler,    NULL);
+	if (ref_tex->ycbcr_conversion != VK_NULL_HANDLE) vkDestroySamplerYcbcrConversion(_skr_vk.device, ref_tex->ycbcr_conversion, NULL);
+	if (ref_tex->mem.block        != 0)              _skr_mem_free(ref_tex->mem);
+	if (ref_tex->image            != VK_NULL_HANDLE) vkDestroyImage                 (_skr_vk.device, ref_tex->image,            NULL);
+	*ref_tex = (skr_tex_t){0};
+}
+
+static skr_err_ _skr_tex_import(const _skr_tex_import_t* import, skr_tex_t* out_tex) {
+	*out_tex = (skr_tex_t){0};
+
+	VkResult vr = vkCreateImage(_skr_vk.device, &import->image, NULL, &out_tex->image);
+	if (vr != VK_SUCCESS) {
+		skr_log(skr_log_critical, "%s: vkCreateImage failed: 0x%X", import->caller, (uint32_t)vr);
+		*out_tex = (skr_tex_t){0};
+		return skr_err_device_error;
+	}
+
+	VkMemoryRequirements reqs;
+	vkGetImageMemoryRequirements(_skr_vk.device, out_tex->image, &reqs);
+	uint32_t memory_type = _skr_mem_find_type(import->memory_type_bits != 0 ? import->memory_type_bits : reqs.memoryTypeBits, _skr_mem_usage_gpu);
+	if (memory_type == UINT32_MAX) {
+		skr_log(skr_log_critical, "%s: no compatible memory type", import->caller);
+		_skr_tex_import_undo(out_tex);
+		return skr_err_unsupported;
+	}
+
+	// On success the handle belongs to the memory: an fd is consumed, a Win32 handle duplicated
+	VkMemoryDedicatedAllocateInfo dedicated = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+		.pNext = import->memory_import,
+		.image = import->dedicated ? out_tex->image : VK_NULL_HANDLE,
+	};
+	VkMemoryAllocateInfo alloc = {
+		.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext           = &dedicated,
+		.allocationSize  = import->allocation_size > 0 ? import->allocation_size : reqs.size,
+		.memoryTypeIndex = memory_type,
+	};
+	VkDeviceMemory memory;
+	vr = vkAllocateMemory(_skr_vk.device, &alloc, NULL, &memory);
+	if (vr != VK_SUCCESS) {
+		skr_log(skr_log_critical, "%s: vkAllocateMemory failed: 0x%X", import->caller, (uint32_t)vr);
+		_skr_tex_import_undo(out_tex);
+		return skr_err_device_error;
+	}
+	out_tex->mem = _skr_mem_import(memory, alloc.allocationSize);
+	if (out_tex->mem.block == 0) {
+		vkFreeMemory(_skr_vk.device, memory, NULL);
+		_skr_tex_import_undo(out_tex);
+		return skr_err_out_of_memory;
+	}
+	vr = vkBindImageMemory(_skr_vk.device, out_tex->image, memory, import->memory_offset);
+	if (vr != VK_SUCCESS) {
+		skr_log(skr_log_critical, "%s: vkBindImageMemory failed: 0x%X", import->caller, (uint32_t)vr);
+		_skr_tex_import_undo(out_tex);
+		return skr_err_device_error;
+	}
+
+	VkSamplerYcbcrConversionInfo ycbcr_view = { .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO };
+	if (import->ycbcr) {
+		skr_err_ err = _skr_ycbcr_create(import->image.format, import->ycbcr_pnext, import->ycbcr_model, import->ycbcr_range,
+			import->ycbcr_components, import->ycbcr_x_chroma, import->ycbcr_y_chroma, &out_tex->ycbcr_conversion, &out_tex->ycbcr_sampler);
+		if (err != skr_err_success) {
+			_skr_tex_import_undo(out_tex);
+			return err;
+		}
+		ycbcr_view.conversion = out_tex->ycbcr_conversion;
+	}
+
+	vr = vkCreateImageView(_skr_vk.device, &(VkImageViewCreateInfo){
+		.sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.pNext            = import->ycbcr ? &ycbcr_view : NULL,
+		.image            = out_tex->image,
+		.viewType         = import->view_type,
+		.format           = import->image.format,
+		.subresourceRange = { import->aspect_mask, 0, import->image.mipLevels, 0, import->image.arrayLayers },
+	}, NULL, &out_tex->view);
+	if (vr != VK_SUCCESS) {
+		skr_log(skr_log_critical, "%s: vkCreateImageView failed: 0x%X", import->caller, (uint32_t)vr);
+		out_tex->view = VK_NULL_HANDLE;
+		_skr_tex_import_undo(out_tex);
+		return skr_err_device_error;
+	}
+
+	out_tex->size             = (skr_vec3i_t){ (int32_t)import->image.extent.width, (int32_t)import->image.extent.height, (int32_t)import->image.extent.depth };
+	out_tex->format           = import->format;
+	out_tex->flags            = import->flags;
+	out_tex->samples          = VK_SAMPLE_COUNT_1_BIT;
+	out_tex->mip_levels       = import->image.mipLevels;
+	out_tex->layer_count      = import->image.arrayLayers;
+	out_tex->aspect_mask      = import->aspect_mask;
+	out_tex->usage            = import->image.usage;
+	out_tex->rest_layout      = _skr_tex_rest_layout(out_tex);
+	out_tex->needs_init       = true;
+	out_tex->sampler_settings = import->sampler;
+	out_tex->sampler          = out_tex->ycbcr_sampler != VK_NULL_HANDLE ? out_tex->ycbcr_sampler : _skr_sampler_cache_acquire(import->sampler);
+	out_tex->bind_uid         = _skr_uid_new();
+
+	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
+	_skr_tex_init(ctx.cmd, out_tex);
+	_skr_cmd_release(ctx.cmd);
+	return skr_err_success;
+}
 
 skr_err_ skr_tex_create_external_gl(skr_tex_external_gl_info_t info, skr_tex_t* out_tex) {
 	if (!out_tex) return skr_err_invalid_parameter;
@@ -166,21 +297,32 @@ skr_err_ skr_tex_create_external_gl(skr_tex_external_gl_info_t info, skr_tex_t* 
 		return skr_err_unsupported;
 	}
 
-	// Determine which handle type to use based on what the caller provided
-	// and what extensions are available
-	VkExternalMemoryHandleTypeFlagBits handle_type = 0;
-	bool use_fd = false;
-
+	// The handle the caller provided picks the import, when its extension is there
+	VkImportMemoryFdInfoKHR import_fd = {
+		.sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+		.fd         = info.fd,
+	};
+#ifdef _WIN32
+	VkImportMemoryWin32HandleInfoKHR import_win32 = {
+		.sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+		.handle     = (HANDLE)info.handle,
+	};
+#endif
+	const void*                        memory_import = NULL;
+	VkExternalMemoryHandleTypeFlagBits handle_type   = 0;
 	if (info.fd >= 0 && _skr_vk.has_external_memory_fd) {
-		handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-		use_fd = true;
+		memory_import = &import_fd;
+		handle_type   = import_fd.handleType;
 	}
 #ifdef _WIN32
 	else if (info.handle != NULL && _skr_vk.has_external_memory_win32) {
-		handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+		memory_import = &import_win32;
+		handle_type   = import_win32.handleType;
 	}
 #endif
-	else {
+	if (memory_import == NULL) {
 		skr_log(skr_log_warning, "skr_tex_create_external_gl: no valid handle provided or matching extension unavailable");
 		return skr_err_invalid_parameter;
 	}
@@ -191,185 +333,57 @@ skr_err_ skr_tex_create_external_gl(skr_tex_external_gl_info_t info, skr_tex_t* 
 		return skr_err_unsupported;
 	}
 
-	*out_tex = (skr_tex_t){0};
-
-	// Determine image type and view type from flags
-	VkImageType     image_type = VK_IMAGE_TYPE_2D;
-	VkImageViewType view_type  = VK_IMAGE_VIEW_TYPE_2D;
-	uint32_t layer_count       = info.array_layers > 0 ? info.array_layers : 1;
-	uint32_t depth             = 1;
-
+	VkImageType     image_type  = VK_IMAGE_TYPE_2D;
+	VkImageViewType view_type   = VK_IMAGE_VIEW_TYPE_2D;
+	uint32_t        layer_count = info.array_layers > 0 ? info.array_layers : 1;
+	uint32_t        depth       = 1;
 	if (info.flags & skr_tex_flags_3d) {
-		image_type = VK_IMAGE_TYPE_3D;
-		view_type  = VK_IMAGE_VIEW_TYPE_3D;
-		depth      = info.size.z > 1 ? info.size.z : 1;
+		image_type  = VK_IMAGE_TYPE_3D;
+		view_type   = VK_IMAGE_VIEW_TYPE_3D;
+		depth       = info.size.z > 1 ? info.size.z : 1;
 		layer_count = 1;
 	} else if (info.flags & skr_tex_flags_cubemap) {
 		view_type   = VK_IMAGE_VIEW_TYPE_CUBE;
 		layer_count = 6;
 	} else if ((info.flags & skr_tex_flags_array) || layer_count > 1) {
-		view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		view_type   = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 	}
 
-	uint32_t mip_levels = info.mip_levels > 0 ? info.mip_levels : 1;
+	VkImageAspectFlags aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+	if (_skr_format_is_depth   (vk_format)) aspect_mask  = VK_IMAGE_ASPECT_DEPTH_BIT;
+	if (_skr_format_has_stencil(vk_format)) aspect_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
 
-	// Create VkImage with external memory info
 	VkExternalMemoryImageCreateInfo external_info = {
 		.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
 		.handleTypes = handle_type,
 	};
-	VkImageCreateInfo image_info = {
-		.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.pNext         = &external_info,
-		.imageType     = image_type,
-		.format        = vk_format,
-		.extent        = { info.size.x, info.size.y, depth },
-		.mipLevels     = mip_levels,
-		.arrayLayers   = layer_count,
-		.samples       = VK_SAMPLE_COUNT_1_BIT,
-		.tiling        = info.linear_tiling ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
-		.usage         = info.linear_tiling ? VK_IMAGE_USAGE_SAMPLED_BIT : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT),
-		.sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.flags         = (info.flags & skr_tex_flags_cubemap) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
-	};
-
-	VkResult vr = vkCreateImage(_skr_vk.device, &image_info, NULL, &out_tex->image);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_gl: vkCreateImage failed: 0x%X", (uint32_t)vr);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Query memory requirements
-	VkMemoryRequirements mem_reqs;
-	vkGetImageMemoryRequirements(_skr_vk.device, out_tex->image, &mem_reqs);
-
-	// Find compatible memory type
-	uint32_t memory_type_index = _skr_mem_find_type(mem_reqs.memoryTypeBits, _skr_mem_usage_gpu);
-
-	if (memory_type_index == UINT32_MAX) {
-		skr_log(skr_log_critical, "skr_tex_create_external_gl: no compatible memory type");
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_unsupported;
-	}
-
-	// Build the pNext chain for memory import. All import structs are declared
-	// at this scope so they remain alive for vkAllocateMemory.
-	// Chain: VkMemoryAllocateInfo -> VkMemoryDedicatedAllocateInfo -> VkImportMemory*InfoKHR
-	VkImportMemoryFdInfoKHR import_fd = {
-		.sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-		.handleType = handle_type,
-		.fd         = info.fd,
-	};
-#ifdef _WIN32
-	VkImportMemoryWin32HandleInfoKHR import_win32 = {
-		.sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
-		.handleType = handle_type,
-		.handle     = (HANDLE)info.handle,
-	};
-#endif
-	VkMemoryDedicatedAllocateInfo dedicated_info = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-		.pNext = use_fd ? (void*)&import_fd :
-#ifdef _WIN32
-		         (void*)&import_win32,
-#else
-		         NULL,
-#endif
-		.image = info.dedicated ? out_tex->image : VK_NULL_HANDLE,
-	};
-	VkMemoryAllocateInfo alloc_info = {
-		.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.pNext           = &dedicated_info,
-		.allocationSize  = info.allocation_size > 0 ? info.allocation_size : mem_reqs.size,
-		.memoryTypeIndex = memory_type_index,
-	};
-
-	// Note: on success, fd is consumed by vkAllocateMemory and must not be closed.
-	// On Windows, the handle is duplicated internally.
-	VkDeviceMemory memory;
-	vr = vkAllocateMemory(_skr_vk.device, &alloc_info, NULL, &memory);
-
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_gl: vkAllocateMemory failed: 0x%X", (uint32_t)vr);
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-	out_tex->mem = _skr_mem_import(memory, alloc_info.allocationSize);
-	if (out_tex->mem.block == 0) {
-		vkFreeMemory  (_skr_vk.device, memory, NULL);
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_out_of_memory;
-	}
-
-	vr = vkBindImageMemory(_skr_vk.device, out_tex->image, memory, info.memory_offset);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_gl: vkBindImageMemory failed: 0x%X", (uint32_t)vr);
-		_skr_mem_free(out_tex->mem);
-		vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Determine aspect mask
-	VkImageAspectFlags aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
-	if (_skr_format_is_depth   (vk_format)) { aspect_mask  = VK_IMAGE_ASPECT_DEPTH_BIT;   }
-	if (_skr_format_has_stencil(vk_format)) { aspect_mask |= VK_IMAGE_ASPECT_STENCIL_BIT; }
-
-	// Create image view
-	VkImageViewCreateInfo view_info = {
-		.sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.image    = out_tex->image,
-		.viewType = view_type,
-		.format   = vk_format,
-		.subresourceRange = {
-			.aspectMask     = aspect_mask,
-			.baseMipLevel   = 0,
-			.levelCount     = mip_levels,
-			.baseArrayLayer = 0,
-			.layerCount     = layer_count,
+	return _skr_tex_import(&(_skr_tex_import_t){
+		.caller = "skr_tex_create_external_gl",
+		.image  = {
+			.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+			.pNext         = &external_info,
+			.flags         = (info.flags & skr_tex_flags_cubemap) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+			.imageType     = image_type,
+			.format        = vk_format,
+			.extent        = { info.size.x, info.size.y, depth },
+			.mipLevels     = info.mip_levels > 0 ? info.mip_levels : 1,
+			.arrayLayers   = layer_count,
+			.samples       = VK_SAMPLE_COUNT_1_BIT,
+			.tiling        = info.linear_tiling ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
+			.usage         = info.linear_tiling ? VK_IMAGE_USAGE_SAMPLED_BIT : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+			.sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 		},
-	};
-
-	vr = vkCreateImageView(_skr_vk.device, &view_info, NULL, &out_tex->view);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_gl: vkCreateImageView failed: 0x%X", (uint32_t)vr);
-		_skr_mem_free(out_tex->mem);
-		vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Populate texture metadata
-	out_tex->size        = (skr_vec3i_t){ info.size.x, info.size.y, (int32_t)depth };
-	out_tex->format      = info.format;
-	out_tex->flags       = info.flags;
-	out_tex->samples     = VK_SAMPLE_COUNT_1_BIT;
-	out_tex->mip_levels  = mip_levels;
-	out_tex->layer_count = layer_count;
-	out_tex->aspect_mask = aspect_mask;
-	out_tex->usage       = image_info.usage;
-	out_tex->is_external = false;  // We own the imported memory
-
-	// Layout tracking
-	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->needs_init            = true;
-	out_tex->is_transient_discard = false;
-
-	// Sampler
-	out_tex->sampler_settings = info.sampler;
-	out_tex->sampler          = _skr_sampler_cache_acquire(info.sampler);
-	out_tex->bind_uid         = _skr_uid_new();
-
-	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_tex_init(ctx.cmd, out_tex);
-	_skr_cmd_release(ctx.cmd);
-
-	return skr_err_success;
+		.memory_import   = memory_import,
+		.dedicated       = info.dedicated,
+		.allocation_size = info.allocation_size,
+		.memory_offset   = info.memory_offset,
+		.view_type       = view_type,
+		.aspect_mask     = aspect_mask,
+		.format          = info.format,
+		.flags           = info.flags,
+		.sampler         = info.sampler,
+	}, out_tex);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -381,7 +395,6 @@ skr_err_ skr_tex_create_external_dma(skr_tex_external_dma_info_t info, skr_tex_t
 		skr_log(skr_log_warning, "skr_tex_create_external_dma: DMA-BUF extensions not available");
 		return skr_err_unsupported;
 	}
-
 	if (info.fd < 0) {
 		skr_log(skr_log_warning, "skr_tex_create_external_dma: invalid fd");
 		return skr_err_invalid_parameter;
@@ -393,206 +406,64 @@ skr_err_ skr_tex_create_external_dma(skr_tex_external_dma_info_t info, skr_tex_t
 		return skr_err_unsupported;
 	}
 
-	*out_tex = (skr_tex_t){0};
-
-	// Build pNext chain: ImageCreateInfo -> ExternalMemory -> FormatList -> DrmModifierExplicit
+	// A DRM format modifier needs a format list (VK_KHR_image_format_list)
 	VkExternalMemoryImageCreateInfo external_info = {
 		.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
 		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
 	};
-
-	// DRM format modifier requires a format list (VK_KHR_image_format_list)
 	VkImageFormatListCreateInfo format_list = {
 		.sType           = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
 		.pNext           = &external_info,
 		.viewFormatCount = 1,
 		.pViewFormats    = &vk_format,
 	};
-
-	// Plane layout for the modifier
 	VkSubresourceLayout plane_layout = {
 		.offset   = info.offset,
 		.rowPitch = info.row_pitch,
-		.size     = 0, // Ignored for single-plane
-		.arrayPitch = 0,
-		.depthPitch = 0,
 	};
-
 	VkImageDrmFormatModifierExplicitCreateInfoEXT drm_info = {
-		.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+		.sType                       = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
 		.pNext                       = &format_list,
 		.drmFormatModifier           = info.drm_modifier,
 		.drmFormatModifierPlaneCount = 1,
 		.pPlaneLayouts               = &plane_layout,
 	};
-
-	VkImageCreateInfo image_info = {
-		.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.pNext         = &drm_info,
-		.imageType     = VK_IMAGE_TYPE_2D,
-		.format        = vk_format,
-		.extent        = { info.size.x, info.size.y, 1 },
-		.mipLevels     = 1,
-		.arrayLayers   = 1,
-		.samples       = VK_SAMPLE_COUNT_1_BIT,
-		.tiling        = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-		.usage         = VK_IMAGE_USAGE_SAMPLED_BIT,
-		.sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-	};
-
-	VkResult vr = vkCreateImage(_skr_vk.device, &image_info, NULL, &out_tex->image);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_dma: vkCreateImage failed: 0x%X", (uint32_t)vr);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Query memory requirements
-	VkMemoryRequirements mem_reqs;
-	vkGetImageMemoryRequirements(_skr_vk.device, out_tex->image, &mem_reqs);
-
-	// Find compatible memory type
-	uint32_t memory_type_index = _skr_mem_find_type(mem_reqs.memoryTypeBits, _skr_mem_usage_gpu);
-
-	if (memory_type_index == UINT32_MAX) {
-		skr_log(skr_log_critical, "skr_tex_create_external_dma: no compatible memory type");
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_unsupported;
-	}
-
-	// Import memory from DMA-BUF fd
 	VkImportMemoryFdInfoKHR import_fd = {
 		.sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
 		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
 		.fd         = info.fd,
 	};
-	VkMemoryDedicatedAllocateInfo dedicated_info = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-		.pNext = &import_fd,
-		.image = out_tex->image,
-	};
-	VkMemoryAllocateInfo alloc_info = {
-		.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.pNext           = &dedicated_info,
-		.allocationSize  = info.allocation_size > 0 ? info.allocation_size : mem_reqs.size,
-		.memoryTypeIndex = memory_type_index,
-	};
-
-	VkDeviceMemory memory;
-	vr = vkAllocateMemory(_skr_vk.device, &alloc_info, NULL, &memory);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_dma: vkAllocateMemory failed: 0x%X", (uint32_t)vr);
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-	out_tex->mem = _skr_mem_import(memory, alloc_info.allocationSize);
-	if (out_tex->mem.block == 0) {
-		vkFreeMemory  (_skr_vk.device, memory, NULL);
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_out_of_memory;
-	}
-	// Note: on success, the fd is consumed by vkAllocateMemory and must not be closed
-
-	vr = vkBindImageMemory(_skr_vk.device, out_tex->image, memory, 0);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_dma: vkBindImageMemory failed: 0x%X", (uint32_t)vr);
-		_skr_mem_free(out_tex->mem);
-		vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// For YUV formats, create YCbCr conversion + immutable sampler
-	VkSamplerYcbcrConversion ycbcr_conversion = VK_NULL_HANDLE;
-	VkSampler                ycbcr_sampler    = VK_NULL_HANDLE;
-	VkSamplerYcbcrConversionInfo ycbcr_view_info = {
-		.sType      = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
-		.conversion = VK_NULL_HANDLE,
-	};
-
-	bool is_yuv = _skr_tex_fmt_is_yuv(info.format);
-	if (is_yuv) {
-		skr_err_ err = _skr_ycbcr_create(
-			vk_format,
-			NULL,
-			VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
-			VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
-			(VkComponentMapping){ VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY },
-			VK_CHROMA_LOCATION_COSITED_EVEN,
-			VK_CHROMA_LOCATION_COSITED_EVEN,
-			&ycbcr_conversion,
-			&ycbcr_sampler);
-
-		if (err != skr_err_success) {
-			_skr_mem_free(out_tex->mem);
-			vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-			*out_tex = (skr_tex_t){0};
-			return err;
-		}
-		ycbcr_view_info.conversion = ycbcr_conversion;
-	}
-
-	// Create image view (with YCbCr conversion in pNext for YUV formats)
-	VkImageViewCreateInfo view_info = {
-		.sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.pNext    = is_yuv ? (void*)&ycbcr_view_info : NULL,
-		.image    = out_tex->image,
-		.viewType = VK_IMAGE_VIEW_TYPE_2D,
-		.format   = vk_format,
-		.subresourceRange = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = 1,
-			.baseArrayLayer = 0,
-			.layerCount     = 1,
+	return _skr_tex_import(&(_skr_tex_import_t){
+		.caller = "skr_tex_create_external_dma",
+		.image  = {
+			.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+			.pNext         = &drm_info,
+			.imageType     = VK_IMAGE_TYPE_2D,
+			.format        = vk_format,
+			.extent        = { info.size.x, info.size.y, 1 },
+			.mipLevels     = 1,
+			.arrayLayers   = 1,
+			.samples       = VK_SAMPLE_COUNT_1_BIT,
+			.tiling        = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+			.usage         = VK_IMAGE_USAGE_SAMPLED_BIT,
+			.sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 		},
-	};
-
-	vr = vkCreateImageView(_skr_vk.device, &view_info, NULL, &out_tex->view);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_dma: vkCreateImageView failed: 0x%X", (uint32_t)vr);
-		if (ycbcr_sampler)    vkDestroySampler                (_skr_vk.device, ycbcr_sampler,    NULL);
-		if (ycbcr_conversion) vkDestroySamplerYcbcrConversion (_skr_vk.device, ycbcr_conversion, NULL);
-		_skr_mem_free(out_tex->mem);
-		vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Populate texture metadata
-	out_tex->size        = (skr_vec3i_t){ info.size.x, info.size.y, 1 };
-	out_tex->format      = info.format;
-	out_tex->flags       = 0;
-	out_tex->samples     = VK_SAMPLE_COUNT_1_BIT;
-	out_tex->mip_levels  = 1;
-	out_tex->layer_count = 1;
-	out_tex->aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
-	out_tex->usage       = image_info.usage;
-	out_tex->is_external = false; // We own the imported memory
-
-	// Layout tracking
-	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->needs_init            = true;
-	out_tex->is_transient_discard = false;
-
-	// YCbCr tracking
-	out_tex->ycbcr_conversion = ycbcr_conversion;
-	out_tex->ycbcr_sampler    = ycbcr_sampler;
-
-	// Sampler: use immutable YCbCr sampler for YUV, otherwise use sampler cache
-	out_tex->sampler_settings = info.sampler;
-	out_tex->sampler          = ycbcr_sampler != VK_NULL_HANDLE ? ycbcr_sampler : _skr_sampler_cache_acquire(info.sampler);
-	out_tex->bind_uid         = _skr_uid_new();
-
-	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_tex_init(ctx.cmd, out_tex);
-	_skr_cmd_release(ctx.cmd);
-
-	return skr_err_success;
+		.memory_import    = &import_fd,
+		.dedicated        = true,
+		.allocation_size  = info.allocation_size,
+		.view_type        = VK_IMAGE_VIEW_TYPE_2D,
+		.aspect_mask      = VK_IMAGE_ASPECT_COLOR_BIT,
+		.ycbcr            = _skr_tex_fmt_is_yuv(info.format),
+		.ycbcr_model      = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709,
+		.ycbcr_range      = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+		.ycbcr_components = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY },
+		.ycbcr_x_chroma   = VK_CHROMA_LOCATION_COSITED_EVEN,
+		.ycbcr_y_chroma   = VK_CHROMA_LOCATION_COSITED_EVEN,
+		.format           = info.format,
+		.flags            = skr_tex_flags_none,
+		.sampler          = info.sampler,
+	}, out_tex);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -612,13 +483,10 @@ skr_err_ skr_tex_create_external_ahb(skr_tex_external_ahb_info_t info, skr_tex_t
 		return skr_err_unsupported;
 	}
 
-	AHardwareBuffer* ahb = (AHardwareBuffer*)info.hardware_buffer;
-
-	// Get AHardwareBuffer description
+	AHardwareBuffer*     ahb = (AHardwareBuffer*)info.hardware_buffer;
 	AHardwareBuffer_Desc ahb_desc;
 	AHardwareBuffer_describe(ahb, &ahb_desc);
 
-	// Query Vulkan format properties from AHB
 	VkAndroidHardwareBufferFormatPropertiesANDROID format_props = {
 		.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
 	};
@@ -626,37 +494,25 @@ skr_err_ skr_tex_create_external_ahb(skr_tex_external_ahb_info_t info, skr_tex_t
 		.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
 		.pNext = &format_props,
 	};
-
 	VkResult vr = vkGetAndroidHardwareBufferPropertiesANDROID(_skr_vk.device, ahb, &ahb_props);
 	if (vr != VK_SUCCESS) {
 		skr_log(skr_log_critical, "skr_tex_create_external_ahb: vkGetAndroidHardwareBufferPropertiesANDROID failed: 0x%X", (uint32_t)vr);
 		return skr_err_device_error;
 	}
 
-	// Determine format: use provided, or auto-detect from AHB
-	VkFormat vk_format = VK_FORMAT_UNDEFINED;
-	if (info.format != skr_tex_fmt_none) {
-		vk_format = skr_tex_fmt_to_native(info.format);
-	}
-	if (vk_format == VK_FORMAT_UNDEFINED) {
-		vk_format = format_props.format;
-	}
-
-	// For YUV/external-format AHBs, format may be UNDEFINED - that's OK if externalFormat is set
-	bool is_external_format = (vk_format == VK_FORMAT_UNDEFINED && format_props.externalFormat != 0);
+	// The caller's format, else the buffer's own. An opaque external format
+	// (video, mostly) stays UNDEFINED and samples through its YCbCr conversion.
+	VkFormat vk_format = info.format != skr_tex_fmt_none ? skr_tex_fmt_to_native(info.format) : VK_FORMAT_UNDEFINED;
+	if (vk_format == VK_FORMAT_UNDEFINED) vk_format = format_props.format;
+	bool is_external_format = vk_format == VK_FORMAT_UNDEFINED && format_props.externalFormat != 0;
 	if (vk_format == VK_FORMAT_UNDEFINED && !is_external_format) {
 		skr_log(skr_log_warning, "skr_tex_create_external_ahb: cannot determine format");
 		return skr_err_unsupported;
 	}
-
 	skr_tex_fmt_ skr_format = info.format;
-	if (skr_format == skr_tex_fmt_none && vk_format != VK_FORMAT_UNDEFINED) {
+	if (skr_format == skr_tex_fmt_none && vk_format != VK_FORMAT_UNDEFINED)
 		skr_format = skr_tex_fmt_from_native(vk_format);
-	}
 
-	*out_tex = (skr_tex_t){0};
-
-	// Build pNext chain for image creation
 	VkExternalFormatANDROID external_format = {
 		.sType          = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
 		.externalFormat = format_props.externalFormat,
@@ -666,196 +522,50 @@ skr_err_ skr_tex_create_external_ahb(skr_tex_external_ahb_info_t info, skr_tex_t
 		.pNext       = is_external_format ? &external_format : NULL,
 		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
 	};
-
-	VkImageCreateInfo image_info = {
-		.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.pNext         = &external_mem_info,
-		.imageType     = VK_IMAGE_TYPE_2D,
-		.format        = is_external_format ? VK_FORMAT_UNDEFINED : vk_format,
-		.extent        = { ahb_desc.width, ahb_desc.height, 1 },
-		.mipLevels     = 1,
-		.arrayLayers   = ahb_desc.layers > 0 ? ahb_desc.layers : 1,
-		.samples       = VK_SAMPLE_COUNT_1_BIT,
-		.tiling        = VK_IMAGE_TILING_OPTIMAL,
-		.usage         = VK_IMAGE_USAGE_SAMPLED_BIT,
-		.sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-	};
-
-	vr = vkCreateImage(_skr_vk.device, &image_info, NULL, &out_tex->image);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_ahb: vkCreateImage failed: 0x%X", (uint32_t)vr);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Import AHB memory (requires dedicated allocation)
 	VkImportAndroidHardwareBufferInfoANDROID import_info = {
 		.sType  = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
 		.buffer = ahb,
 	};
-	VkMemoryDedicatedAllocateInfo dedicated_info = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-		.pNext = &import_info,
-		.image = out_tex->image,
-	};
-
-	// Find memory type from AHB-reported bits
-	uint32_t memory_type_index = _skr_mem_find_type(ahb_props.memoryTypeBits, _skr_mem_usage_gpu);
-
-	if (memory_type_index == UINT32_MAX) {
-		skr_log(skr_log_critical, "skr_tex_create_external_ahb: no compatible memory type");
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_unsupported;
-	}
-
-	VkMemoryAllocateInfo alloc_info = {
-		.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.pNext           = &dedicated_info,
-		.allocationSize  = ahb_props.allocationSize,
-		.memoryTypeIndex = memory_type_index,
-	};
-
-	VkDeviceMemory memory;
-	vr = vkAllocateMemory(_skr_vk.device, &alloc_info, NULL, &memory);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_ahb: vkAllocateMemory failed: 0x%X", (uint32_t)vr);
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-	out_tex->mem = _skr_mem_import(memory, alloc_info.allocationSize);
-	if (out_tex->mem.block == 0) {
-		vkFreeMemory  (_skr_vk.device, memory, NULL);
-		vkDestroyImage(_skr_vk.device, out_tex->image, NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_out_of_memory;
-	}
-
-	vr = vkBindImageMemory(_skr_vk.device, out_tex->image, memory, 0);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_ahb: vkBindImageMemory failed: 0x%X", (uint32_t)vr);
-		_skr_mem_free(out_tex->mem);
-		vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Acquire AHB reference if we own it
-	if (info.owns_buffer) {
-		AHardwareBuffer_acquire(ahb);
-	}
-
-	// Create YCbCr conversion + immutable sampler for YUV formats. This covers
-	// both opaque external formats (VK_FORMAT_UNDEFINED) and known YUV formats
-	// (NV12, P010, etc.) that the driver may report for AHB video frames.
-	VkSamplerYcbcrConversion ycbcr_conversion = VK_NULL_HANDLE;
-	VkSampler                ycbcr_sampler    = VK_NULL_HANDLE;
-	VkSamplerYcbcrConversionInfo ycbcr_info   = {
-		.sType      = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
-		.conversion = VK_NULL_HANDLE,
-	};
-
-	bool needs_ycbcr = is_external_format || _skr_tex_fmt_is_yuv(skr_format);
-	if (needs_ycbcr) {
-		VkExternalFormatANDROID ext_fmt = {
-			.sType          = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
-			.externalFormat = format_props.externalFormat,
-		};
-
-		skr_err_ err = _skr_ycbcr_create(
-			is_external_format ? VK_FORMAT_UNDEFINED : vk_format,
-			is_external_format ? &ext_fmt             : NULL,
-			format_props.suggestedYcbcrModel,
-			format_props.suggestedYcbcrRange,
-			format_props.samplerYcbcrConversionComponents,
-			format_props.suggestedXChromaOffset,
-			format_props.suggestedYChromaOffset,
-			&ycbcr_conversion,
-			&ycbcr_sampler);
-
-		if (err != skr_err_success) {
-			if (info.owns_buffer) AHardwareBuffer_release(ahb);
-			_skr_mem_free(out_tex->mem);
-			vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-			*out_tex = (skr_tex_t){0};
-			return err;
-		}
-
-		ycbcr_info.conversion = ycbcr_conversion;
-	}
-
-	// Create image view
 	uint32_t layer_count = ahb_desc.layers > 0 ? ahb_desc.layers : 1;
-
-	VkImageViewCreateInfo view_info = {
-		.sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-		.image    = out_tex->image,
-		.viewType = layer_count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
-		.format   = is_external_format ? VK_FORMAT_UNDEFINED : vk_format,
-		.subresourceRange = {
-			.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-			.baseMipLevel   = 0,
-			.levelCount     = 1,
-			.baseArrayLayer = 0,
-			.layerCount     = layer_count,
+	skr_err_ err = _skr_tex_import(&(_skr_tex_import_t){
+		.caller = "skr_tex_create_external_ahb",
+		.image  = {
+			.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+			.pNext         = &external_mem_info,
+			.imageType     = VK_IMAGE_TYPE_2D,
+			.format        = is_external_format ? VK_FORMAT_UNDEFINED : vk_format,
+			.extent        = { ahb_desc.width, ahb_desc.height, 1 },
+			.mipLevels     = 1,
+			.arrayLayers   = layer_count,
+			.samples       = VK_SAMPLE_COUNT_1_BIT,
+			.tiling        = VK_IMAGE_TILING_OPTIMAL,
+			.usage         = VK_IMAGE_USAGE_SAMPLED_BIT,
+			.sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 		},
-	};
+		.memory_import    = &import_info,
+		.dedicated        = true,
+		.memory_type_bits = ahb_props.memoryTypeBits,
+		.allocation_size  = ahb_props.allocationSize,
+		.view_type        = layer_count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+		.aspect_mask      = VK_IMAGE_ASPECT_COLOR_BIT,
+		// Opaque formats, and the YUV formats drivers report for video frames
+		.ycbcr            = is_external_format || _skr_tex_fmt_is_yuv(skr_format),
+		.ycbcr_pnext      = is_external_format ? &external_format : NULL,
+		.ycbcr_model      = format_props.suggestedYcbcrModel,
+		.ycbcr_range      = format_props.suggestedYcbcrRange,
+		.ycbcr_components = format_props.samplerYcbcrConversionComponents,
+		.ycbcr_x_chroma   = format_props.suggestedXChromaOffset,
+		.ycbcr_y_chroma   = format_props.suggestedYChromaOffset,
+		.format           = skr_format,
+		.flags            = layer_count > 1 ? skr_tex_flags_array : skr_tex_flags_none,
+		.sampler          = info.sampler,
+	}, out_tex);
+	if (err != skr_err_success) return err;
 
-	// Attach YCbCr conversion info to the view for any YUV format
-	if (needs_ycbcr) {
-		view_info.pNext = &ycbcr_info;
-	}
-
-	vr = vkCreateImageView(_skr_vk.device, &view_info, NULL, &out_tex->view);
-	if (vr != VK_SUCCESS) {
-		skr_log(skr_log_critical, "skr_tex_create_external_ahb: vkCreateImageView failed: 0x%X", (uint32_t)vr);
-		if (ycbcr_sampler)    vkDestroySampler                (_skr_vk.device, ycbcr_sampler,    NULL);
-		if (ycbcr_conversion) vkDestroySamplerYcbcrConversion (_skr_vk.device, ycbcr_conversion, NULL);
-		if (info.owns_buffer) AHardwareBuffer_release(ahb);
-		_skr_mem_free(out_tex->mem);
-		vkDestroyImage(_skr_vk.device, out_tex->image,  NULL);
-		*out_tex = (skr_tex_t){0};
-		return skr_err_device_error;
-	}
-
-	// Store metadata
-	out_tex->size        = (skr_vec3i_t){ (int32_t)ahb_desc.width, (int32_t)ahb_desc.height, 1 };
-	out_tex->format      = skr_format;
-	out_tex->flags       = layer_count > 1 ? skr_tex_flags_array : skr_tex_flags_none;
-	out_tex->samples     = VK_SAMPLE_COUNT_1_BIT;
-	out_tex->mip_levels  = 1;
-	out_tex->layer_count = layer_count;
-	out_tex->aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
-	out_tex->usage       = image_info.usage;
-	out_tex->is_external = false;  // We own the imported memory
-
-	// AHB tracking
-	out_tex->ahb_handle      = info.hardware_buffer;
-	out_tex->owns_ahb        = info.owns_buffer;
-	out_tex->ycbcr_conversion = ycbcr_conversion;
-	out_tex->ycbcr_sampler    = ycbcr_sampler;
-
-	// Layout tracking
-	out_tex->rest_layout           = _skr_tex_rest_layout(out_tex);
-	out_tex->needs_init            = true;
-	out_tex->is_transient_discard = false;
-
-	// Sampler: use the YCbCr immutable sampler if created, otherwise use the sampler cache
-	if (ycbcr_sampler != VK_NULL_HANDLE) {
-		out_tex->sampler_settings = info.sampler;
-		out_tex->sampler          = ycbcr_sampler;
-	} else {
-		out_tex->sampler_settings = info.sampler;
-		out_tex->sampler          = _skr_sampler_cache_acquire(info.sampler);
-	}
-	out_tex->bind_uid = _skr_uid_new();
-
-	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_tex_init(ctx.cmd, out_tex);
-	_skr_cmd_release(ctx.cmd);
-
+	if (info.owns_buffer) AHardwareBuffer_acquire(ahb);
+	out_tex->ahb_handle = info.hardware_buffer;
+	out_tex->owns_ahb   = info.owns_buffer;
 	return skr_err_success;
 #endif // __ANDROID__
 }
