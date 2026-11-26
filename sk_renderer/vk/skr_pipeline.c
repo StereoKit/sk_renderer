@@ -19,10 +19,7 @@
 
 typedef struct {
 	_skr_pipeline_material_key_t     key;
-	VkPipelineLayout                 layout;
-	_skr_desc_layout_t               descriptor_layout;
-	uint32_t                         dyn_bindings[3]; // dynamic-offset bindings of descriptor_layout, ascending
-	uint32_t                         dyn_count;
+	_skr_material_layout_t           layouts;
 	int32_t                          ref_count;
 } _skr_pipeline_material_slot_t;
 
@@ -102,6 +99,7 @@ static inline bool _skr_pipeline_is_real(VkPipeline p) {
 
 static VkRenderPass     _skr_pipeline_create_renderpass(const skr_pipeline_renderpass_key_t* key);
 static VkPipelineLayout _skr_pipeline_create_layout    (VkDescriptorSetLayout descriptor_layout, bool split);
+static void             _skr_pipeline_create_gfx_template(const VkDescriptorSetLayoutBinding* bindings, uint32_t binding_ct, _skr_material_layout_t* ref_layouts);
 static VkPipeline       _skr_pipeline_create           (int32_t material_idx, int32_t renderpass_idx, int32_t vertformat_idx);
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -178,12 +176,14 @@ void _skr_pipeline_shutdown(void) {
 	if (_skr_pipeline_cache.materials) {
 		for (int32_t m = 0; m < _skr_pipeline_cache.material_capacity; m++) {
 			if (_skr_pipeline_cache.materials[m].ref_count > 0) {
-				if (_skr_pipeline_cache.materials[m].layout != VK_NULL_HANDLE) {
-					vkDestroyPipelineLayout(_skr_vk.device, _skr_pipeline_cache.materials[m].layout, NULL);
+				if (_skr_pipeline_cache.materials[m].layouts.layout != VK_NULL_HANDLE) {
+					vkDestroyPipelineLayout(_skr_vk.device, _skr_pipeline_cache.materials[m].layouts.layout, NULL);
 				}
-				if (_skr_pipeline_cache.materials[m].descriptor_layout.handle != VK_NULL_HANDLE) {
-					vkDestroyDescriptorSetLayout(_skr_vk.device, _skr_pipeline_cache.materials[m].descriptor_layout.handle, NULL);
+				if (_skr_pipeline_cache.materials[m].layouts.descriptor_layout.handle != VK_NULL_HANDLE) {
+					vkDestroyDescriptorSetLayout(_skr_vk.device, _skr_pipeline_cache.materials[m].layouts.descriptor_layout.handle, NULL);
 				}
+				if (_skr_pipeline_cache.materials[m].layouts.gfx_template != VK_NULL_HANDLE)
+					vkDestroyDescriptorUpdateTemplate(_skr_vk.device, _skr_pipeline_cache.materials[m].layouts.gfx_template, NULL);
 			}
 		}
 		_skr_free(_skr_pipeline_cache.materials);
@@ -269,25 +269,30 @@ int32_t _skr_pipeline_register_material(const _skr_pipeline_material_key_t* key)
 	skr_stage_ stage_mask = skr_stage_vertex | skr_stage_pixel | skr_stage_compute;
 
 	// Register new material
-	_skr_pipeline_cache.materials[free_slot].key                      = *key;
-	_skr_pipeline_cache.materials[free_slot].descriptor_layout.uid    = _skr_uid_new();
-	bool       split      = _skr_shader_split(key->shader);
-	_skr_pipeline_cache.materials[free_slot].descriptor_layout.handle = _skr_shader_make_layout(_skr_vk.device, _skr_vk.has_push_descriptors, split, &key->shader->meta, stage_mask, key->immutable_samplers, key->immutable_sampler_slots, key->immutable_sampler_count);
-	_skr_pipeline_cache.materials[free_slot].layout                   = _skr_pipeline_create_layout(_skr_pipeline_cache.materials[free_slot].descriptor_layout.handle, split);
-	_skr_pipeline_cache.materials[free_slot].dyn_count                = _skr_shader_dyn_bindings(&key->shader->meta, stage_mask, _skr_vk.has_push_descriptors, split, _skr_pipeline_cache.materials[free_slot].dyn_bindings);
-	_skr_pipeline_cache.materials[free_slot].ref_count                = 1;
+	VkDescriptorSetLayoutBinding bindings[_SKR_DESC_WRITES_MAX];
+	uint32_t                     binding_ct = 0;
+	bool                         split      = _skr_shader_split(key->shader);
+	_skr_material_layout_t*      layouts    = &_skr_pipeline_cache.materials[free_slot].layouts;
+	*layouts = (_skr_material_layout_t){0};
+	_skr_pipeline_cache.materials[free_slot].key       = *key;
+	_skr_pipeline_cache.materials[free_slot].ref_count = 1;
+	layouts->descriptor_layout.uid    = _skr_uid_new();
+	layouts->descriptor_layout.handle = _skr_shader_make_layout(_skr_vk.device, _skr_vk.has_push_descriptors, split, &key->shader->meta, stage_mask, key->immutable_samplers, key->immutable_sampler_slots, key->immutable_sampler_count, bindings, &binding_ct);
+	layouts->layout                   = _skr_pipeline_create_layout(layouts->descriptor_layout.handle, split);
+	layouts->dyn_count                = _skr_shader_dyn_bindings(&key->shader->meta, stage_mask, _skr_vk.has_push_descriptors, split, layouts->dyn_bindings);
+	if (split) _skr_pipeline_create_gfx_template(bindings, binding_ct, layouts);
 
 	// Generate and set debug name for pipeline layout
 	char name[512]; // shader name is up to 256, plus the config suffixes
 	const char* shader_name = key->shader->meta.name[0] ? key->shader->meta.name : "unknown";
 	snprintf(name, sizeof(name), "layout_%s_", shader_name);
 	_skr_append_material_config(name, sizeof(name), key);
-	_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_PIPELINE_LAYOUT, (uint64_t)_skr_pipeline_cache.materials[free_slot].layout, name);
+	_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_PIPELINE_LAYOUT, (uint64_t)_skr_pipeline_cache.materials[free_slot].layouts.layout, name);
 
 	// Generate debug name based on shader
 	snprintf(name, sizeof(name), "layoutdesc_%s_", shader_name);
 	_skr_append_material_config(name, sizeof(name), key);
-	_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, (uint64_t)_skr_pipeline_cache.materials[free_slot].descriptor_layout.handle, name);
+	_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, (uint64_t)_skr_pipeline_cache.materials[free_slot].layouts.descriptor_layout.handle, name);
 
 	mtx_unlock(&_skr_pipeline_cache.mutex);
 	return free_slot;
@@ -417,11 +422,12 @@ void _skr_pipeline_unregister_material(int32_t material_idx) {
 	}
 
 	// Destroy material resources
-	_skr_destroy_shared_pipeline_layout      (_skr_pipeline_cache.materials[material_idx].layout);
-	_skr_destroy_shared_descriptor_set_layout(_skr_pipeline_cache.materials[material_idx].descriptor_layout.handle);
+	_skr_destroy_shared_pipeline_layout      (_skr_pipeline_cache.materials[material_idx].layouts.layout);
+	_skr_destroy_shared_descriptor_set_layout(_skr_pipeline_cache.materials[material_idx].layouts.descriptor_layout.handle);
+	if (_skr_pipeline_cache.materials[material_idx].layouts.gfx_template != VK_NULL_HANDLE)
+		_skr_destroy_shared_desc_template(_skr_pipeline_cache.materials[material_idx].layouts.gfx_template);
 	_skr_destroy_batch_end();
-	_skr_pipeline_cache.materials[material_idx].layout            = VK_NULL_HANDLE;
-	_skr_pipeline_cache.materials[material_idx].descriptor_layout = (_skr_desc_layout_t){0};
+	_skr_pipeline_cache.materials[material_idx].layouts = (_skr_material_layout_t){0};
 
 	mtx_unlock(&_skr_pipeline_cache.mutex);
 }
@@ -611,22 +617,29 @@ VkPipelineLayout _skr_pipeline_get_layout(int32_t material_idx) {
 	if (material_idx < 0 || material_idx >= _skr_pipeline_cache.material_capacity) return VK_NULL_HANDLE;
 	if (_skr_pipeline_cache.materials[material_idx].ref_count <= 0)                return VK_NULL_HANDLE;
 
-	return _skr_pipeline_cache.materials[material_idx].layout;
+	return _skr_pipeline_cache.materials[material_idx].layouts.layout;
 }
 
 _skr_desc_layout_t _skr_pipeline_get_descriptor_layout(int32_t material_idx) {
 	if (material_idx < 0 || material_idx >= _skr_pipeline_cache.material_capacity) return (_skr_desc_layout_t){0};
 	if (_skr_pipeline_cache.materials[material_idx].ref_count <= 0)                return (_skr_desc_layout_t){0};
 
-	return _skr_pipeline_cache.materials[material_idx].descriptor_layout;
+	return _skr_pipeline_cache.materials[material_idx].layouts.descriptor_layout;
+}
+
+// Valid until the pipeline lock is released, which a pass holds throughout
+const _skr_material_layout_t* _skr_pipeline_get_material_layout(int32_t material_idx) {
+	if (material_idx < 0 || material_idx >= _skr_pipeline_cache.material_capacity) return NULL;
+	if (_skr_pipeline_cache.materials[material_idx].ref_count <= 0)                return NULL;
+	return &_skr_pipeline_cache.materials[material_idx].layouts;
 }
 
 uint32_t _skr_pipeline_get_dyn_bindings(int32_t material_idx, uint32_t out_bindings[3]) {
 	if (material_idx < 0 || material_idx >= _skr_pipeline_cache.material_capacity) return 0;
 	const _skr_pipeline_material_slot_t* slot = &_skr_pipeline_cache.materials[material_idx];
 	if (slot->ref_count <= 0) return 0;
-	memcpy(out_bindings, slot->dyn_bindings, sizeof(slot->dyn_bindings));
-	return slot->dyn_count;
+	memcpy(out_bindings, slot->layouts.dyn_bindings, sizeof(slot->layouts.dyn_bindings));
+	return slot->layouts.dyn_count;
 }
 
 VkRenderPass _skr_pipeline_get_renderpass(int32_t renderpass_idx) {
@@ -1536,6 +1549,38 @@ static VkRenderPass _skr_pipeline_create_renderpass(const skr_pipeline_renderpas
 	return render_pass;
 }
 
+// Covers the bindings draws write, which leaves out a mixed shader's compute-only ones
+static void _skr_pipeline_create_gfx_template(const VkDescriptorSetLayoutBinding* bindings, uint32_t binding_ct, _skr_material_layout_t* ref_layouts) {
+	VkDescriptorUpdateTemplateEntry entries[_SKR_DESC_WRITES_MAX];
+	uint32_t                        count = 0;
+	for (uint32_t i = 0; i < binding_ct; i++) {
+		if ((bindings[i].stageFlags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) == 0) continue;
+		ref_layouts->gfx_bindings[count] = (uint16_t)bindings[i].binding;
+		entries[count] = (VkDescriptorUpdateTemplateEntry){
+			.dstBinding      = bindings[i].binding,
+			.descriptorCount = 1,
+			.descriptorType  = bindings[i].descriptorType,
+			.offset          = count * sizeof(_skr_desc_info_t),
+			.stride          = sizeof(_skr_desc_info_t),
+		};
+		count++;
+	}
+	if (count == 0) return;
+
+	VkResult vr = vkCreateDescriptorUpdateTemplate(_skr_vk.device, &(VkDescriptorUpdateTemplateCreateInfo){
+		.sType                      = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+		.descriptorUpdateEntryCount = count,
+		.pDescriptorUpdateEntries   = entries,
+		.templateType               = _skr_vk.has_push_descriptors ? VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR : VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+		.descriptorSetLayout        = ref_layouts->descriptor_layout.handle,
+		.pipelineBindPoint          = VK_PIPELINE_BIND_POINT_GRAPHICS,
+		.pipelineLayout             = ref_layouts->layout,
+		.set                        = SKSC_SET_MATERIAL,
+	}, NULL, &ref_layouts->gfx_template);
+	if (vr != VK_SUCCESS) { SKR_VK_CHECK_NRET(vr, "vkCreateDescriptorUpdateTemplate"); ref_layouts->gfx_template = VK_NULL_HANDLE; return; }
+	ref_layouts->gfx_count = count;
+}
+
 static VkPipelineLayout _skr_pipeline_create_layout(VkDescriptorSetLayout descriptor_layout, bool split) {
 	VkDescriptorSetLayout sets[2] = { _skr_vk.shared_set_layout, descriptor_layout != VK_NULL_HANDLE ? descriptor_layout : _skr_vk.empty_set_layout };
 	VkPipelineLayoutCreateInfo layout_info = {
@@ -1599,7 +1644,7 @@ static VkPipeline _skr_pipeline_create(int32_t material_idx, int32_t renderpass_
 	const _skr_pipeline_material_key_t*  mat_key   = &_skr_pipeline_cache.materials   [material_idx  ].key;
 	const skr_pipeline_renderpass_key_t* rp_key    = &_skr_pipeline_cache.renderpasses[renderpass_idx].key;
 	const skr_vert_type_t*               vert_type = &_skr_pipeline_cache.vertformats [vertformat_idx].vert_type;
-	const VkPipelineLayout               layout    =  _skr_pipeline_cache.materials   [material_idx  ].layout;
+	const VkPipelineLayout               layout    =  _skr_pipeline_cache.materials   [material_idx  ].layouts.layout;
 	const VkRenderPass                   rp        =  _skr_pipeline_get_renderpass(renderpass_idx);
 
 	// One specialization info is shared by both stages; Vulkan ignores map

@@ -607,16 +607,15 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 // The instance buffer binds the whole list; each draw reaches its own run
 // through firstInstance rather than a per-draw descriptor offset.
 static bool _skr_list_bind_descriptors(const _skr_cmd_ctx_t* ctx, const skr_render_item_t* item, skr_bump_result_t material_bump) {
-	_skr_desc_writes_t desc;
-	_skr_desc_writes_begin(&desc, item->pipeline_material_idx);
+	bool              has_params = item->param_buffer_size > 0 && material_bump.buffer;
+	skr_bump_result_t params     = has_params
+		? (skr_bump_result_t){ material_bump.buffer, material_bump.uid, material_bump.offset + item->param_data_offset }
+		: (skr_bump_result_t){0};
 
-	if (item->param_buffer_size > 0 && material_bump.buffer)
-		_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, material_bump.buffer, material_bump.uid, material_bump.offset + item->param_data_offset, item->param_buffer_size);
-
-	const int32_t              ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
-	const skr_material_bind_t* binds          = _skr_bind_pool_get(item->bind_start);
-	int32_t fail_idx = _skr_material_add_writes(binds, item->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, &desc);
+	int32_t fail_idx;
+	bool    bound = _skr_bind_material(ctx->cmd, item->pipeline_material_idx, item->bind_start, item->bind_count, params, has_params ? item->param_buffer_size : 0, &fail_idx);
 	if (fail_idx >= 0) {
+		const skr_material_bind_t* binds = _skr_bind_pool_get(item->bind_start);
 		int32_t       slot = binds[fail_idx].bind.slot;
 		skr_register_ type = (skr_register_)binds[fail_idx].bind.register_type;
 		char          reg_char;
@@ -631,12 +630,8 @@ static bool _skr_list_bind_descriptors(const _skr_cmd_ctx_t* ctx, const skr_rend
 		default:                            reg_char = '?'; reg_num = slot;                       break;
 		}
 		skr_log(skr_log_critical, "Draw call missing binding for register(%c%d)", reg_char, reg_num);
-		return false;
 	}
-
-	return _skr_bind_descriptors(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, item->bind_start,
-		_skr_pipeline_get_layout           (item->pipeline_material_idx),
-		_skr_pipeline_get_descriptor_layout(item->pipeline_material_idx), &desc);
+	return bound;
 }
 
 // Binds each run of filled slots at its own index, as a null handle needs nullDescriptor
@@ -784,31 +779,18 @@ void skr_renderer_draw_mesh_immediate(skr_mesh_t* mesh, skr_material_t* material
 	// Bind pipeline
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
-	_skr_desc_writes_t desc;
-	_skr_desc_writes_begin(&desc, material->pipeline_material_idx);
-	if (material->param_buffer_size > 0) {
-		skr_bump_result_t material_bump = _skr_bump_ring_write(ctx.const_ring, material->param_buffer, material->param_buffer_size);
-		if (material_bump.buffer)
-			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, material_bump.buffer, material_bump.uid, material_bump.offset, material->param_buffer_size);
-	}
-
-	const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
-
-	// Add material texture and buffer bindings
-	const sksc_shader_meta_t* meta = &material->key.shader->meta;
-
-	int32_t fail_idx = _skr_material_add_writes(_skr_bind_pool_get(material->bind_start), material->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, &desc);
-	if (fail_idx >= 0) {
-		skr_log(skr_log_critical, "Immediate draw missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
-		_skr_cmd_release(cmd);
-		return;
-	}
+	skr_bump_result_t params = {0};
+	if (material->param_buffer_size > 0)
+		params = _skr_bump_ring_write(ctx.const_ring, material->param_buffer, material->param_buffer_size);
 
 	// Immediate draws have no system or instance data
 	_skr_cmd_bind_shared_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _skr_vk.shared_dummy_set);
-	bool bound = _skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, material->bind_start,
-	                                   _skr_pipeline_get_layout           (material->pipeline_material_idx),
-	                                   _skr_pipeline_get_descriptor_layout(material->pipeline_material_idx), &desc);
+	int32_t fail_idx;
+	bool    bound = _skr_bind_material(cmd, material->pipeline_material_idx, material->bind_start, material->bind_count, params, params.buffer ? material->param_buffer_size : 0, &fail_idx);
+	if (fail_idx >= 0) {
+		const sksc_shader_meta_t* meta = &material->key.shader->meta;
+		skr_log(skr_log_critical, "Immediate draw missing binding '%s' in shader '%s'", _skr_material_bind_name(meta, fail_idx), meta->name);
+	}
 	if (!bound) {
 		_skr_cmd_release(cmd);
 		return;

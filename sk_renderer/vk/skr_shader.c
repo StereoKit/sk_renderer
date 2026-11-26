@@ -371,7 +371,8 @@ static bool _skr_is_dyn_binding(uint32_t slot, const uint32_t* bindings, uint32_
 	return false;
 }
 
-VkDescriptorSetLayout _skr_shader_make_layout(VkDevice device, bool has_push_descriptors, bool split, const sksc_shader_meta_t* meta, skr_stage_ stage_mask, const VkSampler* immutable_samplers, const int32_t* immutable_sampler_slots, int32_t immutable_sampler_count) {
+VkDescriptorSetLayout _skr_shader_make_layout(VkDevice device, bool has_push_descriptors, bool split, const sksc_shader_meta_t* meta, skr_stage_ stage_mask, const VkSampler* immutable_samplers, const int32_t* immutable_sampler_slots, int32_t immutable_sampler_count, VkDescriptorSetLayoutBinding* opt_out_bindings, uint32_t* opt_out_count) {
+	if (opt_out_count) *opt_out_count = 0;
 	if (meta->buffer_count == 0 && meta->resource_count == 0) {
 		return VK_NULL_HANDLE;
 	}
@@ -474,6 +475,8 @@ VkDescriptorSetLayout _skr_shader_make_layout(VkDevice device, bool has_push_des
 	}
 
 	if (binding_count == 0) return VK_NULL_HANDLE;
+	if (opt_out_bindings) memcpy(opt_out_bindings, bindings, binding_count * sizeof(bindings[0]));
+	if (opt_out_count)    *opt_out_count = binding_count;
 
 	VkDescriptorSetLayoutCreateInfo layout_info = {
 		.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,

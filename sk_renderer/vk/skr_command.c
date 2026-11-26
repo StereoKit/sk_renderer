@@ -4,6 +4,7 @@
 // Copyright (c) 2025 Qualcomm Technologies, Inc.
 
 #include "_sk_renderer.h"
+#include "skr_pipeline.h"
 
 #include <assert.h>
 #include <threads.h>
@@ -467,6 +468,132 @@ static bool _skr_desc_cache_alloc(_skr_desc_cache_t* ref_cache, VkDescriptorSetL
 	return true;
 }
 
+// Identity of everything a draw's material binds resolve to, globals included.
+// 0 means a bind is missing, so the caller takes the path that reports it.
+static uint64_t _skr_material_key(const skr_material_bind_t* binds, uint32_t bind_ct, uint64_t seed) {
+	_skr_globals_snap_t globals = _skr_globals_snap();
+	uint64_t            key     = seed;
+	for (uint32_t i = 0; i < bind_ct; i++) {
+		const skr_material_bind_t* bind = &binds[i];
+		if ((bind->bind.stage_bits & (skr_stage_vertex | skr_stage_pixel)) == 0) continue;
+		if (sksc_bind_is_shared(bind->bind.slot, bind->bind.register_type))   continue;
+		if (bind->bind.slot == SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL)         continue;
+
+		uint64_t id;
+		switch (bind->bind.register_type) {
+		case skr_register_constant:
+		case skr_register_read_buffer:
+		case skr_register_readwrite: {
+			const skr_buffer_t* buffer = _skr_bind_buffer(globals, bind);
+			if (!buffer) return 0;
+			id = buffer->uid;
+			if (buffer == bind->buffer) id ^= (((uint64_t)bind->buffer_offset << 32) | bind->buffer_range) * 0x9E3779B97F4A7C15ull;
+		} break;
+		case skr_register_texture:
+		case skr_register_readwrite_tex: {
+			const skr_tex_t* tex = _skr_bind_tex(globals, bind);
+			if (!tex) return 0;
+			id = tex->bind_uid;
+		} break;
+		default:
+			if (!bind->texture) return 0;
+			id = bind->texture->bind_uid;
+			break;
+		}
+		key = (key ^ id) * 0x100000001b3ull;
+	}
+	return key | 1;
+}
+
+// Rebuilds the entry from the full write path. False leaves it empty, which
+// is the case for writes the template doesn't cover in full.
+static bool _skr_material_cache_fill(_skr_desc_cache_t* ref_cache, _skr_desc_cache_entry_t* ref_entry, const _skr_material_layout_t* layouts, const skr_material_bind_t* binds, uint32_t bind_ct, const _skr_desc_writes_t* writes) {
+	ref_entry->key = 0;
+	if (layouts->gfx_template == VK_NULL_HANDLE || writes->write_ct != layouts->gfx_count) return false;
+
+	if (ref_entry->info_cap < layouts->gfx_count) {
+		_skr_free(ref_entry->infos);
+		ref_entry->infos    = _skr_malloc(layouts->gfx_count * sizeof(_skr_desc_info_t));
+		ref_entry->info_cap = (uint8_t)layouts->gfx_count;
+	}
+	uint32_t filled = 0;
+	ref_entry->param_idx = -1;
+	for (uint32_t w = 0; w < writes->write_ct; w++) {
+		const VkWriteDescriptorSet* write = &writes->writes[w];
+		uint32_t idx = 0;
+		while (idx < layouts->gfx_count && layouts->gfx_bindings[idx] != write->dstBinding) idx++;
+		if (idx == layouts->gfx_count) return false;
+		if (write->pBufferInfo) ref_entry->infos[idx].buffer = write->pBufferInfo[0];
+		else                    ref_entry->infos[idx].image  = write->pImageInfo [0];
+		if (write->dstBinding == SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL) ref_entry->param_idx = (int8_t)idx;
+		filled |= 1u << idx;
+	}
+	if (filled != (1u << layouts->gfx_count) - 1) return false;
+
+	ref_entry->note_writes = false;
+	for (uint32_t i = 0; i < bind_ct; i++) {
+		bool rw = binds[i].bind.register_type == skr_register_readwrite || binds[i].bind.register_type == skr_register_readwrite_tex;
+		if (rw && (binds[i].bind.stage_bits & (skr_stage_vertex | skr_stage_pixel))) ref_entry->note_writes = true;
+	}
+	ref_entry->layout       = layouts->layout;
+	ref_entry->gfx_template = layouts->gfx_template;
+	ref_entry->dyn_count    = (uint8_t)writes->dyn.count;
+
+	if (!_skr_vk.has_push_descriptors) {
+		// The replaced set may still be bound in an in-flight buffer, see _skr_bind_descriptors
+		if (ref_entry->set != VK_NULL_HANDLE)
+			_skr_destroy_private_desc_set(ref_entry->set, ref_entry->pool);
+		ref_entry->set  = VK_NULL_HANDLE;
+		ref_entry->hash = 0;
+		if (!_skr_desc_cache_alloc(ref_cache, layouts->descriptor_layout.handle, &ref_entry->set, &ref_entry->pool))
+			return false;
+		vkUpdateDescriptorSetWithTemplate(_skr_vk.device, ref_entry->set, layouts->gfx_template, ref_entry->infos);
+	}
+	return true;
+}
+
+// A draw's material bind. The resolved descriptors are cached per thread and
+// bind slice, so a repeat bind only patches the param offset.
+bool _skr_bind_material(VkCommandBuffer cmd, int32_t material_idx, int32_t bind_start, uint32_t bind_count, skr_bump_result_t params, uint32_t params_size, int32_t* out_fail_idx) {
+	*out_fail_idx = -1;
+	const _skr_material_layout_t* layouts = _skr_pipeline_get_material_layout(material_idx);
+	if (layouts == NULL) return false;
+
+	_skr_desc_cache_t*         cache = &_skr_cmd_get_thread()->desc_cache;
+	_skr_desc_cache_entry_t*   entry = _skr_desc_cache_entry(cache, bind_start);
+	const skr_material_bind_t* binds = _skr_bind_pool_get(bind_start);
+	if (entry == NULL) {
+		skr_log(skr_log_critical, "Descriptor bind without a bind slice");
+		return false;
+	}
+
+	// The param buffer is baked into a cached set, so a ring reallocation rebuilds it
+	uint64_t key = _skr_material_key(binds, bind_count, (layouts->descriptor_layout.uid ^ (params.uid * 0x9E3779B97F4A7C15ull)) + params_size);
+	if (key == 0 || entry->key != key) {
+		_skr_desc_writes_t desc;
+		_skr_desc_writes_begin(&desc, material_idx);
+		if (params_size > 0 && params.buffer)
+			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, params.buffer, params.uid, params.offset, params_size);
+		const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
+		*out_fail_idx = _skr_material_add_writes(binds, bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, &desc);
+		if (*out_fail_idx >= 0) return false;
+
+		if (!_skr_material_cache_fill(cache, entry, layouts, binds, bind_count, &desc))
+			return _skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, bind_start, layouts->layout, layouts->descriptor_layout, &desc);
+		entry->key = key;
+	}
+
+	if (entry->note_writes) _skr_cmd_note_writes(_skr_write_graphics);
+	if (_skr_vk.has_push_descriptors) {
+		if (entry->param_idx >= 0)
+			entry->infos[entry->param_idx].buffer = (VkDescriptorBufferInfo){ params.buffer, params.offset, params_size };
+		vkCmdPushDescriptorSetWithTemplateKHR(cmd, entry->gfx_template, entry->layout, SKSC_SET_MATERIAL, entry->infos);
+	} else {
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entry->layout, SKSC_SET_MATERIAL, 1, &entry->set, entry->dyn_count, &params.offset);
+	}
+	return true;
+}
+
 bool _skr_bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, uint32_t set, int32_t bind_start, VkPipelineLayout layout, _skr_desc_layout_t desc_layout, _skr_desc_writes_t* ref_writes) {
 	if (ref_writes->write_ct == 0) return true;
 
@@ -492,6 +619,7 @@ bool _skr_bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, 
 			_skr_destroy_private_desc_set(entry->set, entry->pool);
 		entry->set  = VK_NULL_HANDLE;
 		entry->hash = 0;
+		entry->key  = 0;
 		if (!_skr_desc_cache_alloc(cache, desc_layout.handle, &entry->set, &entry->pool))
 			return false;
 		for (uint32_t i = 0; i < ref_writes->write_ct; i++)
@@ -504,8 +632,12 @@ bool _skr_bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, 
 }
 
 void _skr_desc_cache_destroy(_skr_desc_cache_t* ref_cache) {
-	for (uint32_t i = 0; i < _SKR_DESC_CACHE_MAX_CHUNKS; i++)
+	for (uint32_t i = 0; i < _SKR_DESC_CACHE_MAX_CHUNKS; i++) {
+		if (ref_cache->chunks[i] == NULL) continue;
+		for (uint32_t e = 0; e < _SKR_DESC_CACHE_CHUNK; e++)
+			_skr_free(ref_cache->chunks[i][e].infos);
 		_skr_free(ref_cache->chunks[i]);
+	}
 	for (uint32_t i = 0; i < ref_cache->pool_count; i++)
 		vkDestroyDescriptorPool(_skr_vk.device, ref_cache->pools[i], NULL);
 	_skr_free(ref_cache->pools);
