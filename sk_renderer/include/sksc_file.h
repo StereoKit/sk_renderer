@@ -103,7 +103,7 @@ typedef enum {
 // exactly to load — .sks files carry no back-compat by policy; recompile
 // shaders when this bumps. SMOL-V stage blobs carry no version of their own, so
 // a change to that encoding bumps this too (smolv.h).
-#define SKSC_FILE_VERSION 14
+#define SKSC_FILE_VERSION 13
 
 // WGSL stages replace the SPIR-V ViewIndex builtin with a system-owned spec
 // constant named sk_view_index (default 0) using this reserved constant id —
@@ -269,6 +269,7 @@ typedef struct {
 // Shaders with a vertex or pixel stage split their resources across two
 // descriptor sets: the system and instance buffers go in a set every pipeline
 // shares, everything else in the material's set. Compute-only shaders keep one.
+// The loader assigns these, so a compiler can leave every binding in set 0.
 #define SKSC_SET_SHARED   0
 #define SKSC_SET_MATERIAL 1
 static inline bool sksc_bind_is_shared(uint16_t slot, uint8_t register_type) {

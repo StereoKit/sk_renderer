@@ -295,114 +295,6 @@ static bool _sksc_has_svsl_ext(const char *filename) {
 	return true;
 }
 
-// The set sk_renderer expects a binding in, see sksc_bind_is_shared
-static uint32_t _sksc_bind_set(const sksc_shader_meta_t *meta, uint32_t slot) {
-	uint8_t type = skr_register_default;
-	for (uint32_t i = 0; i < meta->buffer_count;   i++) if (meta->buffers  [i].bind.slot == slot) type = meta->buffers  [i].bind.register_type;
-	for (uint32_t i = 0; i < meta->resource_count; i++) if (meta->resources[i].bind.slot == slot) type = meta->resources[i].bind.register_type;
-	return sksc_bind_is_shared((uint16_t)slot, type) ? SKSC_SET_SHARED : SKSC_SET_MATERIAL;
-}
-
-static void _sksc_assign_sets_spirv(const sksc_shader_meta_t *meta, sksc_shader_file_stage_t *stage) {
-	uint32_t *words = (uint32_t *)stage->code;
-	uint32_t  count = stage->code_size / sizeof(uint32_t);
-	const uint32_t op_decorate = 71, dec_binding = 33, dec_set = 34;
-
-	// Binding and DescriptorSet decorations can come in either order, so find bindings first
-	array_t<uint32_t> ids      = {};
-	array_t<uint32_t> bindings = {};
-	for (uint32_t i = 5; i < count; ) {
-		uint32_t len = words[i] >> 16;
-		if (len == 0) break;
-		if ((words[i] & 0xFFFF) == op_decorate && len >= 4 && words[i + 2] == dec_binding) {
-			ids     .add(words[i + 1]);
-			bindings.add(words[i + 3]);
-		}
-		i += len;
-	}
-	for (uint32_t i = 5; i < count; ) {
-		uint32_t len = words[i] >> 16;
-		if (len == 0) break;
-		if ((words[i] & 0xFFFF) == op_decorate && len >= 4 && words[i + 2] == dec_set) {
-			for (size_t b = 0; b < ids.count; b++)
-				if (ids[b] == words[i + 1]) { words[i + 3] = _sksc_bind_set(meta, bindings[b]); break; }
-		}
-		i += len;
-	}
-	ids.free();
-	bindings.free();
-}
-
-static int32_t _sksc_parse_uint(const char *text, size_t at, size_t end, uint32_t *out_value, size_t *out_after) {
-	size_t i = at;
-	while (i < end && text[i] == ' ') i++;
-	uint32_t value = 0; size_t start = i;
-	while (i < end && text[i] >= '0' && text[i] <= '9') { value = value * 10 + (uint32_t)(text[i] - '0'); i++; }
-	if (i == start) return 0;
-	while (i < end && text[i] == ' ') i++;
-	*out_value = value; *out_after = i;
-	return 1;
-}
-
-// Rewrites each "@group(G) @binding(B)" pair. Any "@group(" that isn't part of
-// such a pair fails the compile, so a change in SVSL's output can't slip by.
-static bool _sksc_assign_sets_wgsl(const char *filename, const sksc_shader_meta_t *meta, sksc_shader_file_stage_t *stage) {
-	const char *src = (const char *)stage->code;
-	size_t      len = stage->code_size;
-	bool        nul = len > 0 && src[len - 1] == '\0';
-	if (nul) len--;
-
-	array_t<char> out = {};
-	size_t i = 0;
-	while (i < len) {
-		size_t at = i;
-		while (at + 7 <= len && memcmp(src + at, "@group(", 7) != 0) at++;
-		if (at + 7 > len) at = len;
-		for (size_t c = i; c < at; c++) out.add(src[c]);
-		if (at == len) break;
-
-		uint32_t group, binding; size_t after;
-		bool ok = _sksc_parse_uint(src, at + 7, len, &group, &after) && after < len && src[after] == ')';
-		size_t b = after + 1;
-		while (ok && b < len && (src[b] == ' ' || src[b] == '\n' || src[b] == '\t')) b++;
-		ok = ok && b + 9 <= len && memcmp(src + b, "@binding(", 9) == 0
-		        && _sksc_parse_uint(src, b + 9, len, &binding, &after) && after < len && src[after] == ')';
-		if (!ok) {
-			sksc_log(sksc_log_level_err, "'%s': unexpected WGSL resource attribute, can't assign descriptor sets", filename);
-			out.free();
-			return false;
-		}
-
-		char buffer[64];
-		int  n = snprintf(buffer, sizeof(buffer), "@group(%u) @binding(%u)", _sksc_bind_set(meta, binding), binding);
-		for (int c = 0; c < n; c++) out.add(buffer[c]);
-		i = after + 1;
-	}
-	if (nul) out.add('\0');
-
-	free(stage->code);
-	stage->code      = malloc(out.count);
-	stage->code_size = (uint32_t)out.count;
-	memcpy(stage->code, out.data, out.count);
-	out.free();
-	return true;
-}
-
-// Splits a graphics shader's resources across the shared and material sets
-static bool _sksc_assign_sets(const char *filename, sksc_shader_file_t *file) {
-	bool graphics = false;
-	for (uint32_t i = 0; i < file->stage_count; i++)
-		if (file->stages[i].stage == skr_stage_vertex || file->stages[i].stage == skr_stage_pixel) graphics = true;
-	if (!graphics) return true;
-
-	for (uint32_t i = 0; i < file->stage_count; i++) {
-		sksc_shader_file_stage_t *stage = &file->stages[i];
-		if      (stage->language == skr_shader_lang_spirv) _sksc_assign_sets_spirv(&file->meta, stage);
-		else if (stage->language == skr_shader_lang_wgsl && !_sksc_assign_sets_wgsl(filename, &file->meta, stage)) return false;
-	}
-	return true;
-}
-
 bool sksc_compile(const char *filename, const char *hlsl_text, sksc_settings_t *settings, sksc_shader_file_t *out_file) {
 	*out_file = {};
 	 out_file->meta = {};
@@ -417,7 +309,7 @@ bool sksc_compile(const char *filename, const char *hlsl_text, sksc_settings_t *
 #endif
 	if (want_svsl) {
 #ifdef SKSC_HAS_SVSL
-		bool ok = sksc_svsl_compile(filename, hlsl_text, settings, out_file) && _sksc_assign_sets(filename, out_file);
+		bool ok = sksc_svsl_compile(filename, hlsl_text, settings, out_file);
 		if (ok && !settings->silent_info)
 			sksc_log_shader_info(out_file);
 		return ok;
@@ -491,7 +383,7 @@ bool sksc_compile(const char *filename, const char *hlsl_text, sksc_settings_t *
 	}
 
 	_sksc_meta_pack(&out_file->meta);
-	return _sksc_assign_sets(filename, out_file);
+	return true;
 #else
 	(void)hlsl_text;
 	sksc_log(sksc_log_level_err, "Compiling '%s' needs the glslang backend, but skshaderc was built without it (SKSHADERC_ENABLE_GLSLANG=OFF). Use the SVSL backend (-svsl, or a .svsl source file).", filename);

@@ -241,6 +241,115 @@ static bool _sksc_load_meta(const uint8_t *bytes, uint32_t size, uint32_t *ref_a
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// Descriptor sets
+///////////////////////////////////////////////////////////////////////////////
+
+// The set sk_renderer expects a binding in, see sksc_bind_is_shared
+static uint32_t _sksc_bind_set(const sksc_shader_meta_t *meta, uint32_t slot) {
+	uint8_t type = skr_register_default;
+	for (uint32_t i = 0; i < meta->buffer_count;   i++) if (meta->buffers  [i].bind.slot == slot) type = meta->buffers  [i].bind.register_type;
+	for (uint32_t i = 0; i < meta->resource_count; i++) if (meta->resources[i].bind.slot == slot) type = meta->resources[i].bind.register_type;
+	return sksc_bind_is_shared((uint16_t)slot, type) ? SKSC_SET_SHARED : SKSC_SET_MATERIAL;
+}
+
+// Binding and DescriptorSet decorations come in either order, so bindings are
+// gathered first. A shader has a few dozen at most.
+static bool _sksc_assign_sets_spirv(const sksc_shader_meta_t *meta, uint32_t *ref_words, uint32_t word_count) {
+	const uint32_t op_decorate = 71, dec_binding = 33, dec_set = 34;
+	uint32_t ids[128], bindings[128], count = 0;
+	for (uint32_t i = 5; i < word_count; ) {
+		uint32_t len = ref_words[i] >> 16;
+		if (len == 0 || i + len > word_count) return false;
+		if ((ref_words[i] & 0xFFFF) == op_decorate && len >= 4 && ref_words[i + 2] == dec_binding) {
+			if (count == 128) return false;
+			ids     [count] = ref_words[i + 1];
+			bindings[count] = ref_words[i + 3];
+			count++;
+		}
+		i += len;
+	}
+	for (uint32_t i = 5; i < word_count; i += ref_words[i] >> 16) {
+		if ((ref_words[i] & 0xFFFF) != op_decorate || (ref_words[i] >> 16) < 4 || ref_words[i + 2] != dec_set) continue;
+		for (uint32_t b = 0; b < count; b++)
+			if (ids[b] == ref_words[i + 1]) { ref_words[i + 3] = _sksc_bind_set(meta, bindings[b]); break; }
+	}
+	return true;
+}
+
+static bool _sksc_parse_uint(const char *text, size_t at, size_t end, uint32_t *out_value, size_t *out_after) {
+	size_t i = at;
+	while (i < end && text[i] == ' ') i++;
+	uint32_t value = 0;
+	size_t   start = i;
+	while (i < end && text[i] >= '0' && text[i] <= '9') { value = value * 10 + (uint32_t)(text[i] - '0'); i++; }
+	if (i == start) return false;
+	while (i < end && text[i] == ' ') i++;
+	*out_value = value;
+	*out_after = i;
+	return true;
+}
+
+// Rewrites each "@group(G) @binding(B)" pair. Any "@group(" that isn't part of
+// such a pair fails the load, so a change in a compiler's output can't slip by.
+static bool _sksc_assign_sets_wgsl(const sksc_shader_meta_t *meta, sksc_shader_file_stage_t *ref_stage) {
+	const char *src = (const char *)ref_stage->code;
+	size_t      len = ref_stage->code_size;
+	bool        nul = len > 0 && src[len - 1] == '\0';
+	if (nul) len--;
+
+	// A rewrite adds at most the one space between the two attributes
+	size_t pairs = 0;
+	for (size_t i = 0; i + 7 <= len; i++) if (memcmp(src + i, "@group(", 7) == 0) pairs++;
+	if (pairs == 0) return true;
+	char *out = (char *)malloc(len + pairs + 1);
+	if (out == NULL) return false;
+
+	size_t o = 0, i = 0;
+	while (i < len) {
+		size_t at = i;
+		while (at + 7 <= len && memcmp(src + at, "@group(", 7) != 0) at++;
+		if (at + 7 > len) at = len;
+		memcpy(out + o, src + i, at - i);
+		o += at - i;
+		if (at == len) break;
+
+		uint32_t group, binding;
+		size_t   after;
+		bool ok = _sksc_parse_uint(src, at + 7, len, &group, &after) && after < len && src[after] == ')';
+		size_t b = after + 1;
+		while (ok && b < len && (src[b] == ' ' || src[b] == '\n' || src[b] == '\t')) b++;
+		ok = ok && b + 9 <= len && memcmp(src + b, "@binding(", 9) == 0
+		        && _sksc_parse_uint(src, b + 9, len, &binding, &after) && after < len && src[after] == ')';
+		if (!ok) { free(out); return false; }
+
+		o += (size_t)snprintf(out + o, len + pairs + 1 - o, "@group(%u) @binding(%u)", _sksc_bind_set(meta, binding), binding);
+		i = after + 1;
+	}
+	if (nul) out[o++] = '\0';
+
+	free(ref_stage->code);
+	ref_stage->code      = out;
+	ref_stage->code_size = (uint32_t)o;
+	return true;
+}
+
+// Only graphics shaders split their resources, see SKSC_SET_SHARED
+static bool _sksc_assign_sets(sksc_shader_file_t *ref_file) {
+	bool graphics = false;
+	for (uint32_t i = 0; i < ref_file->stage_count; i++)
+		if (ref_file->stages[i].stage == skr_stage_vertex || ref_file->stages[i].stage == skr_stage_pixel) graphics = true;
+	if (!graphics) return true;
+
+	for (uint32_t i = 0; i < ref_file->stage_count; i++) {
+		sksc_shader_file_stage_t *stage = &ref_file->stages[i];
+		if (stage->code == NULL) continue;
+		if (stage->language == skr_shader_lang_spirv && !_sksc_assign_sets_spirv(&ref_file->meta, (uint32_t *)stage->code, stage->code_size / sizeof(uint32_t))) return false;
+		if (stage->language == skr_shader_lang_wgsl  && !_sksc_assign_sets_wgsl (&ref_file->meta, stage)) return false;
+	}
+	return true;
+}
+
+///////////////////////////////////////////////////////////////////////////////
 
 sksc_result_ sksc_shader_file_load_memory(const void *data, uint32_t size, sksc_shader_file_t *out_file) {
 	uint16_t file_version = 0;
@@ -313,6 +422,7 @@ sksc_result_ sksc_shader_file_load_memory(const void *data, uint32_t size, sksc_
 	}
 
 	#undef _SKSC_NEED
+	if (!_sksc_assign_sets(out_file)) goto fail;
 	return sksc_result_success;
 
 fail:
