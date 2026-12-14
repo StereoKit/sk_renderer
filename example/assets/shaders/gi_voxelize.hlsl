@@ -1,17 +1,18 @@
 //--name = gi_voxelize
-//--color:color = 1,1,1,1
-//--tex_trans   = 0,0,1,1
+//--color:color           = 1,1,1,1
+//--emission_factor:color = 0,0,0,0
+//--tex_trans             = 0,0,1,1
 
 // Voxelizes the scene in one raster pass. The scene draws once through three
 // orthographic views, one per axis, into a throwaway target with one pixel
 // per voxel; each fragment keeps only the view down its triangle's dominant
-// axis, so every triangle lands once. A fragment lights itself (sun and
-// shadow, like the main pass) and merges straight into the voxel volume with
-// atomics, along with its occupancy bit.
+// axis, so every triangle lands once. A fragment lights itself (sun, shadow,
+// previous-frame GI bounce, and emission) and merges into the voxel volume.
 
 #include "common.hlsli"
 
 float4 color;
+float4 emission_factor;
 float4 tex_trans;
 
 struct Inst {
@@ -23,7 +24,7 @@ cbuffer GIBuffer : register(b12, space0) {
 	float3 gi_volume_min;
 	float  gi_intensity;
 	float3 gi_volume_inv; // 1.0 / (volume_max - volume_min)
-	float  _gi_pad;
+	float  gi_bounce;
 };
 
 cbuffer ShadowBuffer : register(b13, space0) {
@@ -34,10 +35,14 @@ cbuffer ShadowBuffer : register(b13, space0) {
 	float    shadow_pixel_size;
 };
 
+Texture2D              emission_tex       : register(t0);
+SamplerState           emission_tex_s     : register(s0);
 Texture2D              albedo_tex         : register(t1);
 SamplerState           albedo_tex_s       : register(s1);
 Texture2D              shadow_map         : register(t14);
 SamplerComparisonState shadow_map_sampler : register(s14);
+
+#include "gi_probe.hlsli"
 
 RWStructuredBuffer<uint> gi_vox : register(u2);
 RWStructuredBuffer<uint> gi_occ : register(u3);
@@ -85,18 +90,29 @@ float4 ps(psIn input) : SV_TARGET {
 	uint   dominant = fn.x >= fn.y && fn.x >= fn.z ? 0u : (fn.y >= fn.z ? 1u : 2u);
 	if (dominant != input.view) discard;
 
-	int3 v = int3(floor((input.world - gi_volume_min) * gi_volume_inv * (float)GI_VOX));
+	float3 uvw_vox = (input.world - gi_volume_min) * gi_volume_inv;
+	int3   v       = int3(floor(uvw_vox * (float)GI_VOX));
 	if (any(asuint(v) >= GI_VOX)) discard;
 
-	// A voxel wants averages, not detail: one filtered shadow tap, and albedo
-	// from the 8x8 mip, which also stays in cache across fragments
+	// A voxel wants averages, not detail: one filtered shadow tap, albedo
+	// from the 8x8 mip, plus previous-frame GI for energy-conserving multi-bounce
 	float3 n      = normalize(input.normal);
 	float  ndotl  = dot(n, light_direction);
-	float  shadow = ndotl > 0 ? shadow_map.SampleCmpLevelZero(shadow_map_sampler, input.shadow_uv.xy, input.shadow_uv.z) : 0;
+	float  shadow = 0.0;
+	[branch] if (ndotl > 0.0) {
+		shadow = shadow_map.SampleCmpLevelZero(shadow_map_sampler, input.shadow_uv.xy, input.shadow_uv.z);
+	}
 	uint   width, height, mips;
 	albedo_tex.GetDimensions(0, width, height, mips);
 	float3 albedo = albedo_tex.SampleLevel(albedo_tex_s, input.uv, max((float)mips - 4.0, 0.0)).rgb * input.color.rgb;
-	float3 lit    = albedo * light_color * saturate(ndotl) * shadow;
+	float3 bounce = 0;
+	[branch] if (gi_bounce > 0.0) {
+		bounce = gi_probe_irradiance(saturate(uvw_vox + n * (0.5 / 32.0)), n) * gi_bounce;
+	}
+	float3 lit = albedo * (light_color * (saturate(ndotl) * shadow) + bounce);
+	if (any(emission_factor.rgb > 0.0)) {
+		lit += emission_tex.SampleLevel(emission_tex_s, input.uv, 0).rgb * emission_factor.rgb;
+	}
 
 	// The max keeps one fragment whole; face bits gather over all of them, so
 	// the loser's are OR-ed back in
@@ -106,6 +122,6 @@ float4 ps(psIn input) : SV_TARGET {
 	InterlockedMax(gi_vox[index], word, prior);
 	uint missing = min(prior, word) & ~max(prior, word) & 63u;
 	if (missing != 0u) InterlockedOr(gi_vox[index], missing);
-	InterlockedOr(gi_occ[gi_occ_word(0u, uint3(v))], gi_occ_bit(uint3(v)));
+	InterlockedOr(gi_occ[gi_occ0_word(uint3(v))], gi_occ0_bit(uint3(v)));
 	return 0;
 }

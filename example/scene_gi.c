@@ -33,8 +33,10 @@ static const float   SHADOW_MAP_FAR        = 50.0f;
 ///////////////////////////////////////////
 
 #define GI_GRID_SIZE       32
-#define GI_VOXELS          64  // per axis of a cube, a power of two from 64; gi_voxel.hlsli matches
-#define GI_OCC_WORDS       (2 * ((GI_VOXELS / 4) * (GI_VOXELS / 4) * (GI_VOXELS / 4) + (GI_VOXELS / 16) * (GI_VOXELS / 16) * (GI_VOXELS / 16) + (GI_VOXELS / 64) * (GI_VOXELS / 64) * (GI_VOXELS / 64)))
+#define GI_VOXELS          64  // per axis of a cube; gi_voxel.hlsli matches
+#define GI_BRICKS          (GI_VOXELS / 4)
+#define GI_OCC_WORDS       (2 * GI_BRICKS * GI_BRICKS * GI_BRICKS + (GI_BRICKS * GI_BRICKS * GI_BRICKS) / 32)
+#define GI_MAX_RAYS        32
 #define GI_HISTORY         16  // frames the probe mean covers, see gi_trace.hlsl
 #define GI_CAM_NEAR        0.000f
 
@@ -58,7 +60,7 @@ typedef struct {
 	float3 gi_volume_min;
 	float  gi_intensity;
 	float3 gi_volume_inv; // 1.0 / (volume_max - volume_min)
-	float  _gi_pad;
+	float  gi_bounce;     // multi-bounce scale, 0 on frame 0 before probes exist
 } gi_buffer_data_t;
 
 typedef enum {
@@ -132,24 +134,25 @@ typedef struct {
 	double             gi_scope_ms[2];       // Summed GPU time of the GI scopes, voxelize and probes
 	uint32_t           gi_scope_frames;
 	int32_t            gi_ray_count;         // Rays per probe per frame
-	float              gi_env_mip;           // Cubemap mip for environment fallback
+	float              gi_env_blur;          // Normalized cubemap blur [0, 1] -> [0, mip_levels - 1]
 	float              gi_env_strength;      // Multiplier for environment contribution
 	float3             gi_volume_min;
 	float3             gi_volume_max;
 	bool               gi_volume_computed;   // Volume bounds computed from model?
 	float              gi_prev_model_scale;  // Track for recompute
 
-	// Voxels: 128^3, written by one raster pass, see gi_voxel.hlsli
+	// Voxels: 64^3, written by one raster pass, see gi_voxel.hlsli
 	skr_buffer_t       gi_vox;               // a word per voxel: radiance and face bits
-	skr_buffer_t       gi_occ;               // the occupancy pyramid the traces skip space with
-	skr_tex_t          gi_vox_target;        // 128^2 x3 throwaway the voxelizer rasterizes into
+	skr_buffer_t       gi_occ;               // level-0 voxel bits + linear level-1 brick bits
+	skr_buffer_t       gi_rays;              // precomputed per-frame rays + cubemap taps
+	skr_tex_t          gi_vox_target;        // 64^2 x3 throwaway the voxelizer rasterizes into
 	skr_shader_t       gi_voxelize_shader;
 	skr_material_t     gi_voxelize_material; // the floor's; the model's come from its shader set 1
 	skr_render_list_t  gi_voxelize_list;
 	skr_shader_t       gi_clear_shader;
 	skr_compute_t      gi_clear;
 	skr_shader_t       gi_occupancy_shader;
-	skr_compute_t      gi_occupancy[2];      // levels 1 and 2
+	skr_compute_t      gi_occupancy;
 
 	// GI debug visualization
 	skr_shader_t       gi_debug_shader;
@@ -451,24 +454,26 @@ static scene_t* _scene_gi_create(void) {
 	scene->gi_volume_max = (float3){ 10.0f,  10.0f,  10.0f};
 	scene->gi_total_frames  = 0;
 	scene->gi_ray_count     = 16;
-	scene->gi_env_mip       = 3.0f;
+	scene->gi_env_blur      = 0.38f;
 	scene->gi_env_strength  = 1.0f;
 	scene->gi_mode          = gi_mode_per_pixel;
 
-	// The probes as lit shaders read them: 12 bytes each in two textures, an
-	// L0 color and one shared direction (gi_probe.hlsli)
+	// The probes as lit shaders read them: 8 bytes each in two 32-bit textures,
+	// an r11g11b10f L0 color and one shared 8-bit direction (gi_probe.hlsli)
 	skr_tex_sampler_t gi_sampler = { .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp };
 	skr_vec3i_t       gi_dims    = { GI_GRID_SIZE, GI_GRID_SIZE, GI_GRID_SIZE };
-	skr_tex_create(skr_tex_fmt_rgba64f, skr_tex_flags_3d | skr_tex_flags_readable | skr_tex_flags_compute, gi_sampler, gi_dims, 1, 1, NULL, &scene->gi_l0);
-	skr_tex_create(skr_tex_fmt_rgba32,  skr_tex_flags_3d | skr_tex_flags_readable | skr_tex_flags_compute, gi_sampler, gi_dims, 1, 1, NULL, &scene->gi_dir);
+	skr_tex_create(skr_tex_fmt_rg11b10uf, skr_tex_flags_3d | skr_tex_flags_readable | skr_tex_flags_compute, gi_sampler, gi_dims, 1, 1, NULL, &scene->gi_l0);
+	skr_tex_create(skr_tex_fmt_rgba32,    skr_tex_flags_3d | skr_tex_flags_readable | skr_tex_flags_compute, gi_sampler, gi_dims, 1, 1, NULL, &scene->gi_dir);
 	skr_tex_set_name(&scene->gi_l0,  "gi_l0");
 	skr_tex_set_name(&scene->gi_dir, "gi_dir");
 
 	// Voxels and their occupancy pyramid. Words start zeroed: empty.
 	skr_buffer_create(NULL, GI_VOXELS * GI_VOXELS * GI_VOXELS, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_vox);
 	skr_buffer_create(NULL, GI_OCC_WORDS, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_occ);
-	skr_buffer_set_name(&scene->gi_vox, "gi_vox");
-	skr_buffer_set_name(&scene->gi_occ, "gi_occ");
+	skr_buffer_create(NULL, GI_MAX_RAYS,  64,               skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_rays);
+	skr_buffer_set_name(&scene->gi_vox,  "gi_vox");
+	skr_buffer_set_name(&scene->gi_occ,  "gi_occ");
+	skr_buffer_set_name(&scene->gi_rays, "gi_rays");
 	skr_tex_create(skr_tex_fmt_r8, skr_tex_flags_writeable | skr_tex_flags_array, (skr_tex_sampler_t){0},
 		(skr_vec3i_t){GI_VOXELS, GI_VOXELS, 3}, 1, 1, NULL, &scene->gi_vox_target);
 	skr_tex_set_name(&scene->gi_vox_target, "gi_vox_target");
@@ -482,9 +487,11 @@ static scene_t* _scene_gi_create(void) {
 		.write_mask = skr_write_none,
 		.depth_test = skr_compare_none,
 	}, &scene->gi_voxelize_material);
-	skr_material_set_tex  (&scene->gi_voxelize_material, "albedo_tex", &scene->floor_texture);
-	skr_material_set_param(&scene->gi_voxelize_material, "color",      sksc_shader_var_float, 4, &(skr_vec4_t){1, 1, 1, 1});
-	skr_material_set_param(&scene->gi_voxelize_material, "tex_trans",  sksc_shader_var_float, 4, &(skr_vec4_t){0, 0, 1, 1});
+	skr_material_set_tex  (&scene->gi_voxelize_material, "albedo_tex",      &scene->floor_texture);
+	skr_material_set_tex  (&scene->gi_voxelize_material, "emission_tex",    &scene->black_texture);
+	skr_material_set_param(&scene->gi_voxelize_material, "color",           sksc_shader_var_float, 4, &(skr_vec4_t){1, 1, 1, 1});
+	skr_material_set_param(&scene->gi_voxelize_material, "emission_factor", sksc_shader_var_float, 4, &(skr_vec4_t){0, 0, 0, 0});
+	skr_material_set_param(&scene->gi_voxelize_material, "tex_trans",       sksc_shader_var_float, 4, &(skr_vec4_t){0, 0, 1, 1});
 	skr_render_list_create(&scene->gi_voxelize_list);
 
 	scene->gi_clear_shader = su_shader_load("shaders/gi_voxel_clear.hlsl.sks", "gi_voxel_clear");
@@ -493,16 +500,15 @@ static scene_t* _scene_gi_create(void) {
 	skr_compute_set_buffer(&scene->gi_clear, "gi_occ", &scene->gi_occ);
 
 	scene->gi_occupancy_shader = su_shader_load("shaders/gi_occupancy.hlsl.sks", "gi_occupancy");
-	for (uint32_t i = 0; i < 2; i++) {
-		skr_compute_create(&scene->gi_occupancy_shader, (skr_compute_info_t){0}, &scene->gi_occupancy[i]);
-		skr_compute_set_buffer(&scene->gi_occupancy[i], "gi_occ", &scene->gi_occ);
-		skr_compute_set_param (&scene->gi_occupancy[i], "level", sksc_shader_var_uint, 1, &(uint32_t){i + 1});
-	}
+	skr_compute_create(&scene->gi_occupancy_shader, (skr_compute_info_t){0}, &scene->gi_occupancy);
+	skr_compute_set_buffer(&scene->gi_occupancy, "gi_occ",  &scene->gi_occ);
+	skr_compute_set_buffer(&scene->gi_occupancy, "gi_rays", &scene->gi_rays);
+	skr_compute_set_param (&scene->gi_occupancy, "history", sksc_shader_var_uint, 1, &(uint32_t){GI_HISTORY});
 
-	// Probe update and its history: per probe, GI_HISTORY slots of 6 fp16
-	// values (L0 color and luminance L1) in 3 words, and the words' fixed-point sums
+	// Probe update and its history: per probe, GI_HISTORY slots packed into 2
+	// words (shared-exponent L0 + signed L1), and their 6 fixed-point sums
 	int32_t probes = GI_GRID_SIZE * GI_GRID_SIZE * GI_GRID_SIZE;
-	skr_buffer_create(NULL, probes * GI_HISTORY * 3, sizeof(uint32_t),    skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_hist);
+	skr_buffer_create(NULL, probes * GI_HISTORY * 2, sizeof(uint32_t),    skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_hist);
 	skr_buffer_create(NULL, probes * 3,              2 * sizeof(int32_t), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->gi_sum);
 	skr_buffer_set_name(&scene->gi_hist, "gi_hist");
 	skr_buffer_set_name(&scene->gi_sum,  "gi_sum");
@@ -510,6 +516,7 @@ static scene_t* _scene_gi_create(void) {
 	skr_compute_create(&scene->gi_trace_shader, (skr_compute_info_t){0}, &scene->gi_trace);
 	skr_compute_set_buffer(&scene->gi_trace, "gi_vox",  &scene->gi_vox);
 	skr_compute_set_buffer(&scene->gi_trace, "gi_occ",  &scene->gi_occ);
+	skr_compute_set_buffer(&scene->gi_trace, "gi_rays", &scene->gi_rays);
 	skr_compute_set_buffer(&scene->gi_trace, "gi_hist", &scene->gi_hist);
 	skr_compute_set_buffer(&scene->gi_trace, "gi_sum",  &scene->gi_sum);
 	skr_compute_set_tex   (&scene->gi_trace, "gi_l0",   &scene->gi_l0);
@@ -622,14 +629,14 @@ static void _scene_gi_destroy(scene_t* base) {
 	// GI voxels
 	skr_buffer_destroy     (&scene->gi_vox);
 	skr_buffer_destroy     (&scene->gi_occ);
+	skr_buffer_destroy     (&scene->gi_rays);
 	skr_tex_destroy        (&scene->gi_vox_target);
 	skr_render_list_destroy(&scene->gi_voxelize_list);
 	skr_material_destroy   (&scene->gi_voxelize_material);
 	skr_shader_destroy     (&scene->gi_voxelize_shader);
 	skr_compute_destroy    (&scene->gi_clear);
 	skr_shader_destroy     (&scene->gi_clear_shader);
-	skr_compute_destroy    (&scene->gi_occupancy[0]);
-	skr_compute_destroy    (&scene->gi_occupancy[1]);
+	skr_compute_destroy    (&scene->gi_occupancy);
 	skr_shader_destroy     (&scene->gi_occupancy_shader);
 
 	// GI debug
@@ -728,10 +735,13 @@ static void _gi_voxel_cameras(float3 vol_min, float3 vol_max, su_system_buffer_t
 // pass, build the occupancy mips, then update every probe. The shadow map and
 // the GIBuffer global have to be current, since the voxelizer lights with them.
 static void _gi_update(scene_gi_t* scene, float4x4 floor_instance, float4x4 model_transform, su_gltf_state_ model_state) {
-	const int32_t bricks = GI_VOXELS / 4;
+	float3   size      = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
+	float3   vox_per_m = { GI_VOXELS / size.x, GI_VOXELS / size.y, GI_VOXELS / size.z };
+	uint32_t slot      = scene->gi_total_frames % GI_HISTORY;
+	uint32_t rays      = (uint32_t)scene->gi_ray_count;
 
 	skr_gpu_scope_begin("GI voxelize");
-	skr_compute_execute(&scene->gi_clear, bricks / 4, bricks / 4, bricks / 4);
+	skr_compute_execute(&scene->gi_clear, (GI_BRICKS * GI_BRICKS * GI_BRICKS) / 32, 1, 1);
 
 	su_system_buffer_t vox_sys;
 	_gi_voxel_cameras(scene->gi_volume_min, scene->gi_volume_max, &vox_sys);
@@ -750,21 +760,19 @@ static void _gi_update(scene_gi_t* scene, float4x4 floor_instance, float4x4 mode
 	skr_pass_submit  (&pass);
 	skr_render_list_clear(&scene->gi_voxelize_list);
 
-	skr_compute_execute(&scene->gi_occupancy[0], bricks / 4,  bricks / 4,  bricks / 4);
-	skr_compute_execute(&scene->gi_occupancy[1], bricks / 16, bricks / 16, bricks / 16);
+	uint32_t env_mip = (uint32_t)roundf(scene->gi_env_blur * (float)(scene->cubemap_texture.mip_levels > 0 ? scene->cubemap_texture.mip_levels - 1 : 0));
+	skr_compute_set_param(&scene->gi_occupancy, "slot",         sksc_shader_var_uint,  1, &slot);
+	skr_compute_set_param(&scene->gi_occupancy, "ray_count",    sksc_shader_var_uint,  1, &rays);
+	skr_compute_set_param(&scene->gi_occupancy, "env_mip",      sksc_shader_var_uint,  1, &env_mip);
+	skr_compute_set_param(&scene->gi_occupancy, "env_strength", sksc_shader_var_float, 1, &scene->gi_env_strength);
+	skr_compute_set_param(&scene->gi_occupancy, "vox_per_m",    sksc_shader_var_float, 3, &vox_per_m);
+	skr_compute_set_tex  (&scene->gi_occupancy, "env_cubemap",  &scene->cubemap_texture);
+	skr_compute_execute  (&scene->gi_occupancy, 1, GI_BRICKS / 4, GI_BRICKS);
 	skr_gpu_scope_end();
 
 	skr_gpu_scope_begin("GI probes");
-	float3 size      = float3_sub(scene->gi_volume_max, scene->gi_volume_min);
-	float3 vox_per_m = { GI_VOXELS / size.x, GI_VOXELS / size.y, GI_VOXELS / size.z };
-	uint32_t slot    = scene->gi_total_frames % GI_HISTORY;
-	uint32_t rays    = (uint32_t)scene->gi_ray_count;
-	skr_compute_set_param(&scene->gi_trace, "slot",         sksc_shader_var_uint,  1, &slot);
-	skr_compute_set_param(&scene->gi_trace, "ray_count",    sksc_shader_var_uint,  1, &rays);
-	skr_compute_set_param(&scene->gi_trace, "env_mip",      sksc_shader_var_float, 1, &scene->gi_env_mip);
-	skr_compute_set_param(&scene->gi_trace, "env_strength", sksc_shader_var_float, 1, &scene->gi_env_strength);
-	skr_compute_set_param(&scene->gi_trace, "vox_per_m",    sksc_shader_var_float, 3, &vox_per_m);
-	skr_compute_set_tex  (&scene->gi_trace, "env_cubemap",  &scene->cubemap_texture);
+	skr_compute_set_param(&scene->gi_trace, "slot",      sksc_shader_var_uint, 1, &slot);
+	skr_compute_set_param(&scene->gi_trace, "ray_count", sksc_shader_var_uint, 1, &rays);
 	skr_compute_execute  (&scene->gi_trace, GI_GRID_SIZE / 4, GI_GRID_SIZE / 4, GI_GRID_SIZE / 4);
 	scene->gi_total_frames++;
 	skr_gpu_scope_end();
@@ -890,6 +898,8 @@ static void _scene_gi_render(scene_t* base, int32_t width, int32_t height, skr_r
 				1.0f / vol_size.y,
 				1.0f / vol_size.z,
 			},
+			// 0.85/pi caps bounce reflectance below 1 even on pure-white surfaces
+			.gi_bounce     = scene->gi_total_frames > 0 ? (0.85f / 3.14159265f) : 0.0f,
 		};
 		skr_buffer_set(&scene->gi_const_buffer, &gi_data, sizeof(gi_buffer_data_t));
 		skr_renderer_set_global_buffer("GIBuffer", &scene->gi_const_buffer);
@@ -1160,7 +1170,7 @@ static void _scene_gi_render_ui(scene_t* base) {
 		igSliderFloat("Intensity", &scene->gi_intensity, 0.0f, 5.0f, "%.2f", 0);
 		igSliderInt("Rays/Probe", &scene->gi_ray_count, 1, 32, "%d", 0);
 		igTextDisabled("%d-direction pattern over %d frames", scene->gi_ray_count * GI_HISTORY, GI_HISTORY);
-		igSliderFloat("Env Mip", &scene->gi_env_mip, 0.0f, 10.0f, "%.1f", 0);
+		igSliderFloat("Env Blur", &scene->gi_env_blur, 0.0f, 1.0f, "%.2f", 0);
 		igSliderFloat("Env Strength", &scene->gi_env_strength, 0.0f, 5.0f, "%.2f", 0);
 	}
 

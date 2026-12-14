@@ -112,19 +112,26 @@ psIn vs(vsIn input, skr_ids_t ids) {
 // Shadow Sampling
 ///////////////////////////////////////////
 
+// 4-tap 3x3 tent PCF via hardware 2x2 comparison filtering (Castaño / The Witness)
 float shadow_factor_pcf3(float3 uv, float scale) {
-	float radius = shadow_pixel_size * scale;
-	float shadow_factor = 0.0;
+	float  px   = shadow_pixel_size * scale;
+	float2 uv_t = uv.xy / px + 0.5;
+	float2 base = floor(uv_t);
+	float2 f    = uv_t - base;
+	float2 uw   = float2(3.0 - 2.0 * f.x, 1.0 + 2.0 * f.x);
+	float2 vw   = float2(3.0 - 2.0 * f.y, 1.0 + 2.0 * f.y);
+	float2 u    = float2((2.0 - f.x) / uw.x - 1.0, f.x / uw.y + 1.0);
+	float2 v    = float2((2.0 - f.y) / vw.x - 1.0, f.y / vw.y + 1.0);
+	float2 o    = (base - 0.5) * px;
+	u *= px;
+	v *= px;
 
-	[unroll]
-	for (int x = -1; x <= 1; x++) {
-		[unroll]
-		for (int y = -1; y <= 1; y++) {
-			float2 offset = float2(x, y) * radius;
-			shadow_factor += shadow_map.SampleCmpLevelZero(shadow_map_sampler, uv.xy + offset, uv.z);
-		}
-	}
-	return shadow_factor / 9.0;
+	float sum = 0.0;
+	sum += uw.x * vw.x * shadow_map.SampleCmpLevelZero(shadow_map_sampler, o + float2(u.x, v.x), uv.z);
+	sum += uw.y * vw.x * shadow_map.SampleCmpLevelZero(shadow_map_sampler, o + float2(u.y, v.x), uv.z);
+	sum += uw.x * vw.y * shadow_map.SampleCmpLevelZero(shadow_map_sampler, o + float2(u.x, v.y), uv.z);
+	sum += uw.y * vw.y * shadow_map.SampleCmpLevelZero(shadow_map_sampler, o + float2(u.y, v.y), uv.z);
+	return sum * (1.0 / 16.0);
 }
 
 ///////////////////////////////////////////
@@ -132,18 +139,19 @@ float shadow_factor_pcf3(float3 uv, float scale) {
 ///////////////////////////////////////////
 
 float4 ps(psIn input) : SV_TARGET {
-	float4 albedo   = albedo_tex  .Sample(albedo_tex_s,   input.uv) * input.color;
-	float3 emissive = emission_tex.Sample(emission_tex_s, input.uv).rgb * emission_factor.rgb;
+	float4 albedo   = albedo_tex.Sample(albedo_tex_s, input.uv) * input.color;
+	float3 emissive = 0;
+	if (any(emission_factor.rgb > 0.0)) {
+		emissive = emission_tex.Sample(emission_tex_s, input.uv).rgb * emission_factor.rgb;
+	}
 
 	// Shadow (ndotl from VS via shadow_uv.w)
 	float ndotl  = input.shadow_uv.w;
-	float shadow = 1.0;
+	float shadow = 0.0;
 	if (ndotl > 0.0) {
 		shadow = shadow_factor_pcf3(input.shadow_uv.xyz, 1.0);
 	}
 
-	float3 diffuse     = albedo.rgb * input.gi_irradiance;
-	float3 directional = albedo.rgb * light_color * saturate(ndotl) * shadow;
-
-	return float4(diffuse + directional + emissive, albedo.a);
+	float3 lit = albedo.rgb * (input.gi_irradiance + light_color * (saturate(ndotl) * shadow)) + emissive;
+	return float4(lit, albedo.a);
 }
