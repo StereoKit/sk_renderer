@@ -1486,7 +1486,7 @@ skr_err_ skr_tex_readback(const skr_tex_t* tex, uint32_t mip_level, uint32_t arr
 	VkBuffer   staging_buffer;
 	_skr_mem_t staging_mem;
 	void*      mapped_data;
-	skr_err_   err = _skr_buffer_create_vk(data_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, _skr_mem_usage_readback, skr_mem_category_staging,
+	skr_err_   err = _skr_buffer_create_vk(data_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, _skr_mem_usage_readback, skr_mem_category_staging, 0,
 		&staging_buffer, &staging_mem, &mapped_data);
 	if (err != skr_err_success) {
 		skr_log(skr_log_critical, "skr_tex_readback: staging buffer creation failed");

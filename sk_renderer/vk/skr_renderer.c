@@ -209,10 +209,47 @@ void _skr_frame_segment_split(VkCommandBuffer cmd, bool opening) {
 	}
 }
 
-void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
+// The frame's batch signals this rather than the ring fence giving the FD:
+// exporting a SYNC_FD resets a fence, which sk_renderer still waits on
+static VkSemaphore _skr_frame_sync_semaphore(void) {
+	if (_skr_vk.frame_sync_semaphore != VK_NULL_HANDLE || !_skr_vk.has_sync_fd_export) return _skr_vk.frame_sync_semaphore;
+
+	VkResult vr = vkCreateSemaphore(_skr_vk.device, &(VkSemaphoreCreateInfo){
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+		.pNext = &(VkExportSemaphoreCreateInfo){ .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT },
+	}, NULL, &_skr_vk.frame_sync_semaphore);
+	if (vr != VK_SUCCESS) {
+		skr_log(skr_log_warning, "vkCreateSemaphore: 0x%X", (uint32_t)vr);
+		_skr_vk.frame_sync_semaphore = VK_NULL_HANDLE;
+		return VK_NULL_HANDLE;
+	}
+	_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)_skr_vk.frame_sync_semaphore, "Frame_Sync_Semaphore");
+	return _skr_vk.frame_sync_semaphore;
+}
+
+// Exporting a SYNC_FD counts as a wait on the semaphore, which frees it for the next frame's signal
+static skr_err_ _skr_frame_sync_fd_export(const skr_future_t* frame, int32_t* out_sync_fd) {
+	VkResult vr = vkGetSemaphoreFdKHR(_skr_vk.device, &(VkSemaphoreGetFdInfoKHR){
+		.sType      = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+		.semaphore  = _skr_vk.frame_sync_semaphore,
+		.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+	}, out_sync_fd);
+	if (vr == VK_SUCCESS) return skr_err_success;
+	*out_sync_fd = -1;
+
+	// Still signaled, so no later frame may signal it: replace it once this frame is done
+	skr_log(skr_log_warning, "vkGetSemaphoreFdKHR: 0x%X", (uint32_t)vr);
+	skr_future_wait(frame);
+	vkDestroySemaphore(_skr_vk.device, _skr_vk.frame_sync_semaphore, NULL);
+	_skr_vk.frame_sync_semaphore = VK_NULL_HANDLE;
+	return skr_err_device_error;
+}
+
+static skr_err_ _skr_frame_end(skr_surface_t** opt_surfaces, uint32_t count, int32_t* opt_out_sync_fd) {
+	if (opt_out_sync_fd) *opt_out_sync_fd = -1;
 	if (!_skr_vk.in_frame) {
 		skr_log(skr_log_warning, "skr_renderer_frame_end called outside frame");
-		return;
+		return skr_err_failure;
 	}
 
 	assert(count <= SKR_MAX_SURFACES && "Maximum surfaces supported for VR stereo");
@@ -233,7 +270,7 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 
 	// Gather semaphores and transition surfaces
 	VkSemaphore wait_semaphores  [SKR_MAX_SURFACES];
-	VkSemaphore signal_semaphores[SKR_MAX_SURFACES];
+	VkSemaphore signal_semaphores[SKR_MAX_SURFACES + 1];
 
 	for (uint32_t i = 0; i < count; i++) {
 		skr_surface_t* surface = opt_surfaces[i];
@@ -247,10 +284,14 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 		signal_semaphores[i] = surface->semaphore_submit [surface->current_image];
 	}
 
+	VkSemaphore sync_semaphore = opt_out_sync_fd ? _skr_frame_sync_semaphore() : VK_NULL_HANDLE;
+	uint32_t    signal_count   = count;
+	if (sync_semaphore != VK_NULL_HANDLE) signal_semaphores[signal_count++] = sync_semaphore;
+
 	// Submit and get future
 	skr_future_t future = _skr_cmd_end_submit(
-		count > 0 ? wait_semaphores   : NULL, count,
-		count > 0 ? signal_semaphores : NULL, count
+		count        > 0 ? wait_semaphores   : NULL, count,
+		signal_count > 0 ? signal_semaphores : NULL, signal_count
 	);
 
 	// Record CPU end time (after submission, before present/vsync)
@@ -325,6 +366,18 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 	_skr_vk.in_frame = false;
 	_skr_vk.frame++;
 	_skr_vk.flight_idx = _skr_vk.frame % SKR_MAX_FRAMES_IN_FLIGHT;
+
+	if (opt_out_sync_fd == NULL)           return skr_err_success;
+	if (sync_semaphore  == VK_NULL_HANDLE) return skr_err_unsupported;
+	return _skr_frame_sync_fd_export(&future, opt_out_sync_fd);
+}
+
+void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
+	_skr_frame_end(opt_surfaces, count, NULL);
+}
+
+skr_err_ skr_renderer_frame_end_fd(skr_surface_t** opt_surfaces, uint32_t count, int32_t* out_sync_fd) {
+	return _skr_frame_end(opt_surfaces, count, out_sync_fd);
 }
 
 // Clear wins over discard, a missing bit still means LOAD. Anything but LOAD

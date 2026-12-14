@@ -14,10 +14,12 @@
 // Helper functions
 ///////////////////////////////////////////////////////////////////////////////
 
-skr_err_ _skr_buffer_create_vk(VkDeviceSize size, VkBufferUsageFlags usage, _skr_mem_usage_ mem_usage, skr_mem_category_ category, VkBuffer* out_buffer, _skr_mem_t* out_mem, void** opt_out_mapped) {
+skr_err_ _skr_buffer_create_vk(VkDeviceSize size, VkBufferUsageFlags usage, _skr_mem_usage_ mem_usage, skr_mem_category_ category, VkExternalMemoryHandleTypeFlags export_types, VkBuffer* out_buffer, _skr_mem_t* out_mem, void** opt_out_mapped) {
 	*out_mem = (_skr_mem_t){0};
+	VkExternalMemoryBufferCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = export_types };
 	VkResult vr = vkCreateBuffer(_skr_vk.device, &(VkBufferCreateInfo){
 		.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.pNext       = export_types ? &external : NULL,
 		.size        = size,
 		.usage       = usage,
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -28,12 +30,24 @@ skr_err_ _skr_buffer_create_vk(VkDeviceSize size, VkBufferUsageFlags usage, _skr
 		return skr_err_device_error;
 	}
 
-	skr_err_ err = _skr_mem_bind_buffer(*out_buffer, mem_usage, category, out_mem, opt_out_mapped);
+	skr_err_ err = _skr_mem_bind_buffer(*out_buffer, mem_usage, category, export_types, out_mem, opt_out_mapped);
 	if (err != skr_err_success) {
 		vkDestroyBuffer(_skr_vk.device, *out_buffer, NULL);
 		*out_buffer = VK_NULL_HANDLE;
 	}
 	return err;
+}
+
+// Drivers can export some buffer usages as DMA-BUFs and not others
+static bool _skr_buffer_dma_exportable(VkBufferUsageFlags usage) {
+	if (!_skr_vk.has_external_memory_fd || !_skr_vk.has_external_memory_dma_buf) return false;
+	VkExternalBufferProperties props = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
+	vkGetPhysicalDeviceExternalBufferProperties(_skr_vk.physical_device, &(VkPhysicalDeviceExternalBufferInfo){
+		.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+		.usage      = usage,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+	}, &props);
+	return (props.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
 }
 
 void _skr_buffer_destroy_vk(VkBuffer buffer, _skr_mem_t mem) {
@@ -106,7 +120,7 @@ skr_err_ _skr_staging_create(VkDeviceSize size, _skr_staging_t* out_staging) {
 		size = _skr_staging_round(size);
 	}
 	out_staging->size = size;
-	return _skr_buffer_create_vk(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, _skr_mem_usage_staging, skr_mem_category_staging,
+	return _skr_buffer_create_vk(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, _skr_mem_usage_staging, skr_mem_category_staging, 0,
 		&out_staging->buffer, &out_staging->mem, &out_staging->mapped);
 }
 
@@ -178,7 +192,7 @@ void _skr_staging_shutdown(void) {
 // Creation and rename slots share this, so a slot always matches the buffer it renames
 static VkBufferUsageFlags _skr_buffer_usage(skr_buffer_type_ type, skr_use_ use, bool initial_data) {
 	VkBufferUsageFlags usage = _skr_to_vk_buffer_usage(type);
-	if (initial_data && !(use & skr_use_dynamic)) usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	if (initial_data && !(use & (skr_use_dynamic | skr_use_readback))) usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	return usage;
 }
 
@@ -192,19 +206,33 @@ static skr_mem_category_ _skr_buffer_category(skr_buffer_type_ type) {
 
 static skr_err_ _skr_buffer_create(const void* opt_data, uint32_t size, skr_buffer_type_ type, skr_use_ use, skr_mem_category_ category, skr_buffer_t* out_buffer) {
 	*out_buffer = (skr_buffer_t){ .size = size, .type = type, .use = use };
-	bool dynamic = use & skr_use_dynamic;
-	bool zero    = opt_data == NULL && !(use & skr_use_uninitialized);
+	bool readback = use & skr_use_readback;
+	bool dynamic  = use & skr_use_dynamic;
+	bool exported = use & skr_use_export;
+	bool zero     = opt_data == NULL && !(use & skr_use_uninitialized);
 
+	// A dynamic buffer moves to fresh memory on skr_buffer_set, leaving an exported FD behind
+	if (dynamic && (readback || exported)) {
+		skr_log(skr_log_critical, "skr_use_dynamic doesn't combine with skr_use_readback or skr_use_export");
+		*out_buffer = (skr_buffer_t){0};
+		return skr_err_invalid_parameter;
+	}
 	VkBufferUsageFlags usage = _skr_buffer_usage(type, use, opt_data != NULL || zero);
+	if (exported && !_skr_buffer_dma_exportable(usage)) {
+		skr_log(skr_log_critical, "skr_use_export: this device can't share a buffer of this type as a DMA-BUF");
+		*out_buffer = (skr_buffer_t){0};
+		return skr_err_unsupported;
+	}
 
-	_skr_mem_usage_ mem_usage = dynamic ? _skr_mem_usage_stream : opt_data ? _skr_mem_usage_upload : _skr_mem_usage_gpu;
-	void*           mapped;
-	skr_err_        err       = _skr_buffer_create_vk(size, usage, mem_usage, category, &out_buffer->buffer, &out_buffer->mem, &mapped);
+	VkExternalMemoryHandleTypeFlags export_types = exported ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : 0;
+	_skr_mem_usage_                 mem_usage    = readback ? _skr_mem_usage_readback : dynamic ? _skr_mem_usage_stream : opt_data ? _skr_mem_usage_upload : _skr_mem_usage_gpu;
+	void*                           mapped       = NULL;
+	skr_err_                        err          = _skr_buffer_create_vk(size, usage, mem_usage, category, export_types, &out_buffer->buffer, &out_buffer->mem, &mapped);
 	if (err != skr_err_success) {
 		*out_buffer = (skr_buffer_t){0};
 		return err;
 	}
-	if (dynamic) out_buffer->mapped = mapped;
+	if (dynamic || readback) out_buffer->mapped = mapped;
 	out_buffer->uid = _skr_uid_new();
 
 	// Zeroed unless asked not to, since pooled memory holds whatever its last owner left
@@ -367,7 +395,7 @@ static _skr_buffer_slot_t* _skr_buffer_ring_take(_skr_buffer_ring_t* ref_ring, c
 	_skr_buffer_slot_t* taken = _skr_malloc(sizeof(_skr_buffer_slot_t));
 	if (!taken) return NULL;
 	*taken = (_skr_buffer_slot_t){ .uid = _skr_uid_new(), .state = _skr_slot_free };
-	if (_skr_buffer_create_vk(buffer->size, _skr_buffer_usage(buffer->type, buffer->use, false), _skr_mem_usage_stream, (skr_mem_category_)buffer->mem.category,
+	if (_skr_buffer_create_vk(buffer->size, _skr_buffer_usage(buffer->type, buffer->use, false), _skr_mem_usage_stream, (skr_mem_category_)buffer->mem.category, 0,
 	                          &taken->buffer, &taken->mem, &taken->mapped) != skr_err_success
 	    || !_skr_buffer_ring_add(ref_ring, taken)) {
 		if (taken->buffer != VK_NULL_HANDLE) {
@@ -417,13 +445,13 @@ void skr_buffer_set(skr_buffer_t* ref_buffer, const void* data, uint32_t size_by
 void skr_buffer_peek(const skr_buffer_t *buffer, void *ref_buffer, uint32_t buffer_size) {
 	if (!buffer || !ref_buffer) return;
 
-	if (!(buffer->use & skr_use_dynamic)) {
-		skr_log(skr_log_critical, "skr_buffer_peek only supports dynamic buffers");
+	if (!(buffer->use & (skr_use_dynamic | skr_use_readback))) {
+		skr_log(skr_log_critical, "skr_buffer_peek only supports dynamic and readback buffers");
 		return;
 	}
 
 	if (!buffer->mapped) {
-		skr_log(skr_log_critical, "Dynamic buffer is not mapped");
+		skr_log(skr_log_critical, "Buffer is not mapped");
 		return;
 	}
 
@@ -434,6 +462,22 @@ void skr_buffer_peek(const skr_buffer_t *buffer, void *ref_buffer, uint32_t buff
 
 uint32_t skr_buffer_get_size(const skr_buffer_t* buffer) {
 	return buffer ? buffer->size : 0;
+}
+
+int32_t skr_buffer_dma_fd(const skr_buffer_t* buffer) {
+	if (!buffer || !(buffer->use & skr_use_export) || buffer->mem.block == 0) return -1;
+
+	int32_t  fd = -1;
+	VkResult vr = vkGetMemoryFdKHR(_skr_vk.device, &(VkMemoryGetFdInfoKHR){
+		.sType      = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+		.memory     = _skr_mem_memory(buffer->mem),
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+	}, &fd);
+	if (vr != VK_SUCCESS) {
+		skr_log(skr_log_warning, "vkGetMemoryFdKHR: 0x%X", (uint32_t)vr);
+		return -1;
+	}
+	return fd;
 }
 
 // A fence wait alone doesn't make device writes visible to the host
@@ -469,7 +513,7 @@ skr_err_ skr_buffer_readback(const skr_buffer_t* buffer, skr_buffer_readback_t* 
 	VkBuffer   staging_buffer;
 	_skr_mem_t staging_mem;
 	void*      mapped;
-	skr_err_   err = _skr_buffer_create_vk(buffer->size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, _skr_mem_usage_readback, skr_mem_category_staging,
+	skr_err_   err = _skr_buffer_create_vk(buffer->size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, _skr_mem_usage_readback, skr_mem_category_staging, 0,
 		&staging_buffer, &staging_mem, &mapped);
 	if (err != skr_err_success) return err;
 

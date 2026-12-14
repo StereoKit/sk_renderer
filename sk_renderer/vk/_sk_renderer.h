@@ -300,6 +300,7 @@ typedef struct {
 	_skr_atomic(int32_t)   ref_count;       // Open-buffer depth; other threads read it at submit
 	uint32_t               pending_draw;    // _skr_write_ bits recorded here but not yet visible to draws
 	uint32_t               pending_compute; // the same, for dispatches
+	uint32_t               pending_host;    // the same, for host reads after submit
 	bool                   alive;
 } _skr_vk_thread_t;
 
@@ -348,7 +349,7 @@ typedef struct {
 	bool                     has_android_hardware_buffer; // VK_ANDROID_external_memory_android_hardware_buffer
 	bool                     has_external_memory_dma_buf; // VK_EXT_external_memory_dma_buf
 	bool                     has_drm_format_modifier;     // VK_EXT_image_drm_format_modifier
-	bool                     has_external_fence_fd;       // VK_KHR_external_fence_fd
+	bool                     has_sync_fd_export;          // VK_KHR_external_semaphore_fd, with SYNC_FD semaphores exportable
 	bool                     has_video_decode;            // VK_KHR_video_decode_queue + related extensions
 	bool                     has_ycbcr_conversion;        // VkPhysicalDeviceSamplerYcbcrConversionFeatures::samplerYcbcrConversion
 	bool                     has_custom_resolve;          // VK_QCOM_render_pass_shader_resolve
@@ -408,6 +409,7 @@ typedef struct {
 
 	skr_buffering_           buffering;
 	bool                     in_frame;  // True when between frame_begin and frame_end
+	VkSemaphore              frame_sync_semaphore;  // skr_renderer_frame_end_fd's, made on first use. Exporting unsignals it for the next frame
 	uint32_t                 frame;
 	uint32_t                 flight_idx;
 
@@ -545,13 +547,14 @@ typedef enum {
 void                  _skr_mem_init                         (void);
 void                  _skr_mem_shutdown                     (void);
 void                  _skr_mem_tick                         (uint32_t frame); // Once per frame: returns long-empty blocks to the driver
-skr_err_              _skr_mem_bind_buffer                  (VkBuffer buffer, _skr_mem_usage_ usage, skr_mem_category_ category, _skr_mem_t* out_mem, void** opt_out_mapped);
+skr_err_              _skr_mem_bind_buffer                  (VkBuffer buffer, _skr_mem_usage_ usage, skr_mem_category_ category, VkExternalMemoryHandleTypeFlags export_types, _skr_mem_t* out_mem, void** opt_out_mapped);
 skr_err_              _skr_mem_bind_image                   (VkImage  image,  VkImageUsageFlags image_usage, _skr_mem_usage_ usage, skr_mem_category_ category, _skr_mem_t* out_mem);
 _skr_mem_t            _skr_mem_import                       (VkDeviceMemory memory, VkDeviceSize size); // Takes ownership; zero on failure, and the caller still owns memory
 void                  _skr_mem_free                         (_skr_mem_t mem);
+VkDeviceMemory        _skr_mem_memory                       (_skr_mem_t mem); // The allocation it lives in, VK_NULL_HANDLE when none
 bool                  _skr_mem_has_lazy                     (void);
 uint32_t              _skr_mem_find_type                    (uint32_t type_bits, _skr_mem_usage_ usage); // For imports, which allocate their own; UINT32_MAX when none fits
-skr_err_              _skr_buffer_create_vk                 (VkDeviceSize size, VkBufferUsageFlags usage, _skr_mem_usage_ mem_usage, skr_mem_category_ category, VkBuffer* out_buffer, _skr_mem_t* out_mem, void** opt_out_mapped);
+skr_err_              _skr_buffer_create_vk                 (VkDeviceSize size, VkBufferUsageFlags usage, _skr_mem_usage_ mem_usage, skr_mem_category_ category, VkExternalMemoryHandleTypeFlags export_types, VkBuffer* out_buffer, _skr_mem_t* out_mem, void** opt_out_mapped);
 void                  _skr_buffer_destroy_vk                (VkBuffer buffer, _skr_mem_t mem); // Shared destroy, once no submission reads it
 
 // Upload source for one copy. Large ones come from and return to a small

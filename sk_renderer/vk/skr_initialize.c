@@ -227,11 +227,11 @@ static void _skr_register_internal_requests(void) {
 	// presentation, see skr_capability_presentation
 	_skr_ext_request(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 	_skr_ext_request(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);          // External memory for GL interop
-	_skr_ext_request(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);     // DMA-BUF import
+	_skr_ext_request(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);     // DMA-BUF import, and export for skr_use_export
 	_skr_ext_request(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 	_skr_ext_request(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
 	_skr_ext_request(VK_QCOM_RENDER_PASS_SHADER_RESOLVE_EXTENSION_NAME);
-	_skr_ext_request(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME);           // Sync FD export for frame fences (VK_KHR_external_fence is core 1.1)
+	_skr_ext_request(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);       // Sync FDs for skr_renderer_frame_end_fd (VK_KHR_external_semaphore is core 1.1)
 	_skr_ext_request(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);               // Budget and usage in skr_mem_get_stats
 	_skr_ext_request(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);         // Postfx depth input attachments (per-reference aspect masks)
 	_skr_ext_request(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME); // Legacy instanced stereo: SV_RenderTargetArrayIndex from the vertex stage
@@ -1427,7 +1427,6 @@ bool skr_init(skr_settings_t settings) {
 	_skr_vk.has_external_memory_dma_buf = skr_vk_request_enabled(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 	_skr_vk.has_drm_format_modifier     = skr_vk_request_enabled(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 	_skr_vk.has_custom_resolve          = skr_vk_request_enabled(VK_QCOM_RENDER_PASS_SHADER_RESOLVE_EXTENSION_NAME);
-	_skr_vk.has_external_fence_fd       = skr_vk_request_enabled(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME);
 	_skr_vk.has_create_renderpass2      = skr_vk_request_enabled(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
 	_skr_vk.has_depth_stencil_resolve   = skr_vk_request_enabled("depth_stencil_resolve");
 	_skr_vk.has_present_fence           = skr_vk_request_enabled("swapchain_maintenance1");
@@ -1467,6 +1466,15 @@ bool skr_init(skr_settings_t settings) {
 	}
 	if (_skr_vk.has_calibrated_timestamps)
 		_skr_vk.get_calibrated_timestamps = calibrated_khr ? vkGetCalibratedTimestampsKHR : vkGetCalibratedTimestampsEXT;
+	// The extension alone doesn't promise SYNC_FD, some drivers only export opaque FDs
+	if (skr_vk_request_enabled(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
+		VkExternalSemaphoreProperties sync_fd = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES };
+		vkGetPhysicalDeviceExternalSemaphoreProperties(_skr_vk.physical_device, &(VkPhysicalDeviceExternalSemaphoreInfo){
+			.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+			.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+		}, &sync_fd);
+		_skr_vk.has_sync_fd_export = (sync_fd.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
+	}
 	_skr_vk.has_subpass_merge_feedback  = skr_vk_request_enabled("subpass_merge_feedback");
 	_skr_vk.has_subgroup_size_control   = skr_vk_request_enabled("subgroup_size_control");
 	_skr_vk.has_ycbcr_conversion        = skr_vk_request_enabled("ycbcr_conversion");
@@ -1837,6 +1845,7 @@ void skr_shutdown(void) {
 
 	if (_skr_vk.pipeline_cache  != VK_NULL_HANDLE) vkDestroyPipelineCache(_skr_vk.device, _skr_vk.pipeline_cache,  NULL);
 	if (_skr_vk.timestamp_pool  != VK_NULL_HANDLE) vkDestroyQueryPool    (_skr_vk.device, _skr_vk.timestamp_pool,  NULL);
+	if (_skr_vk.frame_sync_semaphore != VK_NULL_HANDLE) vkDestroySemaphore(_skr_vk.device, _skr_vk.frame_sync_semaphore, NULL);
 
 	_skr_bind_pool_shutdown();     // Free bind pool after all deferred destroys are done
 	_skr_sampler_cache_shutdown(); // Destroy cached samplers after GPU is idle

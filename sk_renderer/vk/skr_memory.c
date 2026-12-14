@@ -165,15 +165,20 @@ static uint32_t _bits(uint32_t v) {
 
 // Coherent host visible memory is mapped once, for the block's whole life.
 // Nothing here flushes, so a non-coherent type is never handed out mapped.
-static bool _device_alloc(uint32_t type, VkDeviceSize size, VkBuffer opt_buffer, VkImage opt_image, VkDeviceMemory* out_memory, uint8_t** out_mapped) {
+static bool _device_alloc(uint32_t type, VkDeviceSize size, VkBuffer opt_buffer, VkImage opt_image, VkExternalMemoryHandleTypeFlags export_types, VkDeviceMemory* out_memory, uint8_t** out_mapped) {
 	VkMemoryDedicatedAllocateInfo dedicated = {
 		.sType  = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
 		.image  = opt_image,
 		.buffer = opt_buffer,
 	};
+	VkExportMemoryAllocateInfo exported = {
+		.sType       = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+		.pNext       = (opt_buffer || opt_image) ? &dedicated : NULL,
+		.handleTypes = export_types,
+	};
 	VkResult vr = vkAllocateMemory(_skr_vk.device, &(VkMemoryAllocateInfo){
 		.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-		.pNext           = (opt_buffer || opt_image) ? &dedicated : NULL,
+		.pNext           = export_types ? (const void*)&exported : exported.pNext,
 		.allocationSize  = size,
 		.memoryTypeIndex = type,
 	}, NULL, out_memory);
@@ -190,10 +195,10 @@ static bool _device_alloc(uint32_t type, VkDeviceSize size, VkBuffer opt_buffer,
 	return true;
 }
 
-static bool _alloc_dedicated(uint32_t type, VkDeviceSize size, VkBuffer opt_buffer, VkImage opt_image, skr_mem_category_ category, _skr_mem_t* out_mem) {
+static bool _alloc_dedicated(uint32_t type, VkDeviceSize size, VkBuffer opt_buffer, VkImage opt_image, VkExternalMemoryHandleTypeFlags export_types, skr_mem_category_ category, _skr_mem_t* out_mem) {
 	VkDeviceMemory memory;
 	uint8_t*       mapped;
-	if (!_device_alloc(type, size, opt_buffer, opt_image, &memory, &mapped)) return false;
+	if (!_device_alloc(type, size, opt_buffer, opt_image, export_types, &memory, &mapped)) return false;
 
 	uint32_t idx = _block_new();
 	if (idx == 0) {
@@ -278,9 +283,9 @@ static bool _alloc_pooled(uint32_t pool_idx, const VkMemoryRequirements* reqs, s
 	// suballocating meanwhile. A failed block retries at just the size needed.
 	VkDeviceMemory memory;
 	uint8_t*       mapped;
-	if (!_device_alloc(pool->type, block_size, VK_NULL_HANDLE, VK_NULL_HANDLE, &memory, &mapped)) {
+	if (!_device_alloc(pool->type, block_size, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, &memory, &mapped)) {
 		block_size = (size + 0xFFFFu) & ~0xFFFFu;
-		if (!_device_alloc(pool->type, block_size, VK_NULL_HANDLE, VK_NULL_HANDLE, &memory, &mapped)) return false;
+		if (!_device_alloc(pool->type, block_size, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, &memory, &mapped)) return false;
 	}
 	_skr_tlsf_t* tlsf = _skr_malloc(sizeof(_skr_tlsf_t));
 	uint32_t     idx  = tlsf && _skr_tlsf_init(tlsf, block_size) ? _block_new() : 0;
@@ -331,10 +336,11 @@ done:
 	return true;
 }
 
-static skr_err_ _skr_mem_alloc(const VkMemoryRequirements* reqs, bool prefer_dedicated, bool optimal, VkBuffer opt_buffer, VkImage opt_image, _skr_mem_usage_ usage, skr_mem_category_ category, _skr_mem_t* out_mem, VkDeviceSize* out_offset) {
+// Exports always go dedicated: a DMA-BUF shares the whole VkDeviceMemory, neighbors included
+static skr_err_ _skr_mem_alloc(const VkMemoryRequirements* reqs, bool prefer_dedicated, bool optimal, VkBuffer opt_buffer, VkImage opt_image, VkExternalMemoryHandleTypeFlags export_types, _skr_mem_usage_ usage, skr_mem_category_ category, _skr_mem_t* out_mem, VkDeviceSize* out_offset) {
 	*out_mem    = (_skr_mem_t){0};
 	*out_offset = 0;
-	bool dedicated = prefer_dedicated || usage == _skr_mem_usage_lazy;
+	bool dedicated = prefer_dedicated || usage == _skr_mem_usage_lazy || export_types != 0;
 
 	for (uint32_t i = 0; i < _mem.order_count[usage]; i++) {
 		uint32_t type = _mem.order[usage][i];
@@ -346,7 +352,7 @@ static skr_err_ _skr_mem_alloc(const VkMemoryRequirements* reqs, bool prefer_ded
 		uint32_t pooled_max = transient ? _SKR_MEM_TRANSIENT_POOLED_MAX : _SKR_MEM_POOLED_MAX;
 		if (pooled_max > _mem.block_max[type] / 8) pooled_max = _mem.block_max[type] / 8;
 		if (dedicated || reqs->size >= pooled_max || reqs->alignment > pooled_max) {
-			if (_alloc_dedicated(type, reqs->size, opt_buffer, opt_image, category, out_mem)) return skr_err_success;
+			if (_alloc_dedicated(type, reqs->size, opt_buffer, opt_image, export_types, category, out_mem)) return skr_err_success;
 		} else {
 			uint32_t pool = type * 2 + (_mem.split_linear && optimal ? 1 : 0);
 			if (_alloc_pooled(pool, reqs, category, out_mem, out_offset)) return skr_err_success;
@@ -446,7 +452,7 @@ void _skr_mem_shutdown(void) {
 	memset(&_mem, 0, sizeof(_mem)); // Not a compound literal, see _skr_atomic
 }
 
-skr_err_ _skr_mem_bind_buffer(VkBuffer buffer, _skr_mem_usage_ usage, skr_mem_category_ category, _skr_mem_t* out_mem, void** opt_out_mapped) {
+skr_err_ _skr_mem_bind_buffer(VkBuffer buffer, _skr_mem_usage_ usage, skr_mem_category_ category, VkExternalMemoryHandleTypeFlags export_types, _skr_mem_t* out_mem, void** opt_out_mapped) {
 	VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
 	VkMemoryRequirements2         reqs      = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
 	vkGetBufferMemoryRequirements2(_skr_vk.device, &(VkBufferMemoryRequirementsInfo2){
@@ -456,7 +462,7 @@ skr_err_ _skr_mem_bind_buffer(VkBuffer buffer, _skr_mem_usage_ usage, skr_mem_ca
 
 	VkDeviceSize offset;
 	skr_err_     err = _skr_mem_alloc(&reqs.memoryRequirements, dedicated.prefersDedicatedAllocation || dedicated.requiresDedicatedAllocation,
-		false, buffer, VK_NULL_HANDLE, usage, category, out_mem, &offset);
+		false, buffer, VK_NULL_HANDLE, export_types, usage, category, out_mem, &offset);
 	if (err != skr_err_success) return err;
 
 	const _skr_mem_block_t* block = _block(out_mem->block);
@@ -484,7 +490,7 @@ skr_err_ _skr_mem_bind_image(VkImage image, VkImageUsageFlags image_usage, _skr_
 	bool target = image_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 	VkDeviceSize offset;
 	skr_err_     err = _skr_mem_alloc(&reqs.memoryRequirements, target || dedicated.prefersDedicatedAllocation || dedicated.requiresDedicatedAllocation,
-		true, VK_NULL_HANDLE, image, usage, category, out_mem, &offset);
+		true, VK_NULL_HANDLE, image, 0, usage, category, out_mem, &offset);
 	if (err != skr_err_success) return err;
 
 	VkResult vr = vkBindImageMemory(_skr_vk.device, image, _block(out_mem->block)->memory, offset);
@@ -522,6 +528,10 @@ _skr_mem_t _skr_mem_import(VkDeviceMemory memory, VkDeviceSize size) {
 	};
 	_skr_add_u64(&_mem.external, size);
 	return _mem_make(idx, (skr_mem_category_)0);
+}
+
+VkDeviceMemory _skr_mem_memory(_skr_mem_t mem) {
+	return mem.block ? _block(mem.block)->memory : VK_NULL_HANDLE;
 }
 
 void _skr_mem_free(_skr_mem_t mem) {

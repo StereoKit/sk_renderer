@@ -261,14 +261,7 @@ static _skr_cmd_ring_slot_t *_skr_cmd_ring_begin(_skr_vk_thread_t* ref_pool) {
 			.commandPool        = ref_pool->cmd_pool,
 			.commandBufferCount = 1,
 		}, &slot->cmd);
-		VkExportFenceCreateInfo export_fence_info = {
-			.sType       = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
-			.handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-		};
-		vkCreateFence(_skr_vk.device, &(VkFenceCreateInfo){
-			.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-			.pNext = _skr_vk.has_external_fence_fd ? &export_fence_info : NULL,
-		}, NULL, &slot->fence);
+		vkCreateFence(_skr_vk.device, &(VkFenceCreateInfo){ .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, NULL, &slot->fence);
 		char name[64];
 		snprintf(name,sizeof(name), "CommandBuffer_thr%u_%u", ref_pool->thread_idx, idx);
 		_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)slot->cmd, name);
@@ -808,16 +801,18 @@ void _skr_cmd_note_writes(uint32_t writes) {
 	_skr_vk_thread_t* thread = _skr_cmd_get_thread();
 	thread->pending_draw    |= writes;
 	thread->pending_compute |= writes;
+	thread->pending_host    |= writes;
 }
 
 // One memory barrier from every pending writer stage to the consumer about to
 // run. Writes stay pending for the consumers dst_stage doesn't cover.
 static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	const VkPipelineStageFlags draw_stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const VkPipelineStageFlags draw_stages    = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	const VkPipelineStageFlags compute_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-	bool     to_draw    = (dst_stage & draw_stages)    != 0;
-	bool     to_compute = (dst_stage & compute_stages) != 0;
-	uint32_t writes     = (to_draw ? thread->pending_draw : 0) | (to_compute ? thread->pending_compute : 0);
+	bool     to_draw    = (dst_stage & draw_stages)                != 0;
+	bool     to_compute = (dst_stage & compute_stages)             != 0;
+	bool     to_host    = (dst_stage & VK_PIPELINE_STAGE_HOST_BIT) != 0;
+	uint32_t writes     = (to_draw ? thread->pending_draw : 0) | (to_compute ? thread->pending_compute : 0) | (to_host ? thread->pending_host : 0);
 	if (writes == 0) return;
 
 	VkPipelineStageFlags src_stage = 0;
@@ -825,6 +820,7 @@ static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer 
 	if (writes & _skr_write_graphics) src_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 	if (to_draw)    thread->pending_draw    = 0;
 	if (to_compute) thread->pending_compute = 0;
+	if (to_host)    thread->pending_host    = 0;
 
 	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &(VkMemoryBarrier){
 		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -846,8 +842,8 @@ static skr_future_t _skr_cmd_submit(_skr_vk_thread_t* ref_pool, const VkSemaphor
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
 	vkEndCommandBuffer(slot->cmd);
 
-	assert(wait_count   <= SKR_MAX_SURFACES && "Wait count exceeds maximum surfaces");
-	assert(signal_count <= SKR_MAX_SURFACES && "Signal count exceeds maximum surfaces");
+	assert(wait_count   <= SKR_MAX_SURFACES     && "Wait count exceeds maximum surfaces");
+	assert(signal_count <= SKR_MAX_SURFACES + 1 && "Signal count exceeds maximum surfaces and the frame's sync FD");
 	VkPipelineStageFlags wait_stages[SKR_MAX_SURFACES];
 	for (uint32_t i = 0; i < wait_count; i++)
 		wait_stages[i] = _SKR_ACQUIRE_WAIT_STAGE;
@@ -873,12 +869,6 @@ static skr_future_t _skr_cmd_submit(_skr_vk_thread_t* ref_pool, const VkSemaphor
 	_skr_destroy_execute_blocks(done);
 
 	return future;
-}
-
-// The slot most recently handed to the queue; its fence is null when none has been
-static _skr_cmd_ring_slot_t* _skr_cmd_last_submitted(_skr_vk_thread_t* pool) {
-	uint32_t idx = pool->ref_count > 0 ? (pool->cur + skr_MAX_COMMAND_RING - 1) % skr_MAX_COMMAND_RING : pool->cur;
-	return &pool->cmd_ring[idx];
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -992,27 +982,6 @@ skr_future_t skr_future_get_queue(void) {
 	_skr_store_release(&marker->claimed, NULL);
 	_skr_future_leave();
 	return future;
-}
-
-int32_t skr_renderer_frame_fence_fd(void) {
-	if (!_skr_vk.has_external_fence_fd) return -1;
-
-	_skr_vk_thread_t* pool = _skr_cmd_get_thread();
-	if (!pool || !pool->alive) return -1;
-
-	_skr_cmd_ring_slot_t* slot = _skr_cmd_last_submitted(pool);
-	if (slot->fence == VK_NULL_HANDLE) return -1;
-
-	VkFenceGetFdInfoKHR fd_info = {
-		.sType      = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
-		.fence      = slot->fence,
-		.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-	};
-	int fd = -1;
-	if (vkGetFenceFdKHR(_skr_vk.device, &fd_info, &fd) != VK_SUCCESS) {
-		return -1;
-	}
-	return fd;
 }
 
 // A generation mismatch means the slot moved on, which its owner only does

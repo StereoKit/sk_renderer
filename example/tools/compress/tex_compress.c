@@ -71,7 +71,7 @@ uint8_t* tex_compress_readback(skr_tex_t* source, tex_compress_fmt_ format, int3
 	if (bytes == 0) return NULL;
 
 	skr_buffer_t blocks;
-	if (skr_buffer_create(NULL, bytes, 1, skr_buffer_type_storage, (skr_use_)(skr_use_dynamic | skr_use_compute_readwrite | skr_use_uninitialized), &blocks) != skr_err_success)
+	if (skr_buffer_create(NULL, bytes, 1, skr_buffer_type_storage, (skr_use_)(skr_use_readback | skr_use_compute_readwrite | skr_use_uninitialized), &blocks) != skr_err_success)
 		return NULL;
 	skr_buffer_set_name(&blocks, "tc_gpu_readback");
 

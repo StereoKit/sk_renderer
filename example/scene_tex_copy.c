@@ -22,6 +22,14 @@
 #define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
 #include <cimgui.h>
 
+#if defined(SKR_VK) && defined(__linux__)
+#define DMA_BUF_CHECK
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #define ICON_SIZE 256
 #define ICON_MSAA 4
 #define SPHERE_COUNT 5
@@ -84,6 +92,16 @@ typedef struct {
 	bool                  static_pending;
 	bool                  static_done;
 
+	// The fill again, into a readback buffer that's peeked in place, and into
+	// an exported one read through its DMA-BUF as another process would
+	skr_compute_t         peek_compute;
+	skr_buffer_t          peek_buffer;
+	skr_compute_t         export_compute;
+	skr_buffer_t          export_buffer;
+	skr_future_t          peek_future;
+	bool                  peek_pending;
+	bool                  peek_done;
+
 	float time;
 } scene_tex_copy_t;
 
@@ -93,6 +111,30 @@ typedef struct {
 	uint32_t slot;
 	uint32_t _pad[2];
 } rename_params_t;
+
+static bool _fill_matches(const uint32_t* values) {
+	for (uint32_t i = 0; i < FILL_COUNT; i++)
+		if (values[i] != i * 2654435761u + 42u) return false;
+	return true;
+}
+
+#ifdef DMA_BUF_CHECK
+static bool _dma_buf_fill_matches(const skr_buffer_t* buffer) {
+	int32_t fd = skr_buffer_dma_fd(buffer);
+	if (fd < 0) return false;
+	size_t size   = FILL_COUNT * sizeof(uint32_t);
+	void*  mapped = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	bool   ok     = false;
+	if (mapped != MAP_FAILED) {
+		ioctl(fd, DMA_BUF_IOCTL_SYNC, &(struct dma_buf_sync){ .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ });
+		ok = _fill_matches((const uint32_t*)mapped);
+		ioctl(fd, DMA_BUF_IOCTL_SYNC, &(struct dma_buf_sync){ .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ });
+		munmap(mapped, size);
+	}
+	close(fd);
+	return ok;
+}
+#endif
 
 // Save RGBA data to PPM file (simple format, no external deps)
 static bool _save_ppm(const char* filename, const uint8_t* data, int32_t width, int32_t height) {
@@ -185,6 +227,27 @@ static scene_t* _scene_tex_copy_create(void) {
 	skr_compute_set_buffer(&scene->rename_compute, "RenameParams", &scene->rename_params);
 	skr_compute_set_buffer(&scene->rename_compute, "output",       &scene->rename_output);
 
+	// Peeking blocks on WebGPU, which a browser refuses
+#ifndef __EMSCRIPTEN__
+	if (skr_buffer_create(NULL, FILL_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_readback | skr_use_compute_write | skr_use_uninitialized, &scene->peek_buffer) == skr_err_success) {
+		skr_buffer_set_name   (&scene->peek_buffer, "peek_buffer");
+		skr_compute_create    (&scene->fill_shader, (skr_compute_info_t){0}, &scene->peek_compute);
+		skr_compute_set_buffer(&scene->peek_compute, "output", &scene->peek_buffer);
+		skr_compute_set_param (&scene->peek_compute, "count", sksc_shader_var_uint, 1, &(uint32_t){FILL_COUNT});
+	}
+#endif
+#ifdef DMA_BUF_CHECK
+	skr_err_ export_err = skr_buffer_create(NULL, FILL_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_export | skr_use_readback | skr_use_compute_write | skr_use_uninitialized, &scene->export_buffer);
+	if (export_err == skr_err_success) {
+		skr_buffer_set_name   (&scene->export_buffer, "export_buffer");
+		skr_compute_create    (&scene->fill_shader, (skr_compute_info_t){0}, &scene->export_compute);
+		skr_compute_set_buffer(&scene->export_compute, "output", &scene->export_buffer);
+		skr_compute_set_param (&scene->export_compute, "count", sksc_shader_var_uint, 1, &(uint32_t){FILL_COUNT});
+	} else {
+		su_log(su_log_info, "scene_tex_copy: exported buffer skipped, unsupported here (%d)", export_err);
+	}
+#endif
+
 	uint32_t pattern[FILL_COUNT];
 	for (uint32_t i = 0; i < FILL_COUNT; i++) pattern[i] = i * 2246822519u + 7u;
 	skr_buffer_create(pattern, FILL_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_static, &scene->static_buffer);
@@ -204,6 +267,10 @@ static void _scene_tex_copy_destroy(scene_t* s) {
 		skr_buffer_readback_destroy(&scene->buffer_readback);
 	skr_compute_destroy(&scene->fill_compute);
 	skr_buffer_destroy (&scene->fill_buffer);
+	skr_compute_destroy(&scene->peek_compute);
+	skr_buffer_destroy (&scene->peek_buffer);
+	skr_compute_destroy(&scene->export_compute);
+	skr_buffer_destroy (&scene->export_buffer);
 	skr_shader_destroy (&scene->fill_shader);
 
 	su_log(scene->rename_failures == 0 ? su_log_info : su_log_warning,
@@ -269,10 +336,7 @@ static void _scene_tex_copy_update(scene_t* s, float delta_time) {
 
 	// Check if the buffer readback is complete, and verify the compute pattern
 	if (scene->buffer_readback_pending && skr_future_check(&scene->buffer_readback.future) == skr_future_state_ready) {
-		const uint32_t* values = (const uint32_t*)scene->buffer_readback.data;
-		bool ok = scene->buffer_readback.size == FILL_COUNT * sizeof(uint32_t);
-		for (uint32_t i = 0; ok && i < FILL_COUNT; i++)
-			ok = values[i] == i * 2654435761u + 42u;
+		bool ok = scene->buffer_readback.size == FILL_COUNT * sizeof(uint32_t) && _fill_matches((const uint32_t*)scene->buffer_readback.data);
 		su_log(ok ? su_log_info : su_log_warning, "scene_tex_copy: buffer readback %s",
 			ok ? "matches the compute pattern" : "DOES NOT match the compute pattern");
 
@@ -280,6 +344,23 @@ static void _scene_tex_copy_update(scene_t* s, float delta_time) {
 		scene->buffer_readback_pending = false;
 		scene->buffer_readback_done    = true;
 		scene->buffer_readback_ok      = ok;
+	}
+
+	if (scene->peek_pending && skr_future_check(&scene->peek_future) != skr_future_state_pending) {
+		if (skr_buffer_is_valid(&scene->peek_buffer)) {
+			uint32_t values[FILL_COUNT];
+			skr_buffer_peek(&scene->peek_buffer, values, sizeof(values));
+			bool ok = _fill_matches(values);
+			su_log(ok ? su_log_info : su_log_warning, "scene_tex_copy: readback buffer peek %s", ok ? "matches the compute pattern" : "DOES NOT match the compute pattern");
+		}
+#ifdef DMA_BUF_CHECK
+		if (skr_buffer_is_valid(&scene->export_buffer)) {
+			bool ok = _dma_buf_fill_matches(&scene->export_buffer);
+			su_log(ok ? su_log_info : su_log_warning, "scene_tex_copy: exported buffer's DMA-BUF %s", ok ? "matches the compute pattern" : "DOES NOT match the compute pattern");
+		}
+#endif
+		scene->peek_pending = false;
+		scene->peek_done    = true;
 	}
 
 	if (scene->static_pending && skr_future_check(&scene->static_readback.future) == skr_future_state_ready) {
@@ -368,6 +449,13 @@ static void _scene_tex_copy_render(scene_t* s, int32_t width, int32_t height,
 			su_log(su_log_warning, "scene_tex_copy: skr_buffer_readback failed: %d", err);
 			scene->buffer_readback_done = true;
 		}
+	}
+
+	if (!scene->peek_done && !scene->peek_pending) {
+		if (skr_buffer_is_valid(&scene->peek_buffer))   skr_compute_execute(&scene->peek_compute,   (FILL_COUNT + 63) / 64, 1, 1);
+		if (skr_buffer_is_valid(&scene->export_buffer)) skr_compute_execute(&scene->export_compute, (FILL_COUNT + 63) / 64, 1, 1);
+		scene->peek_future  = skr_future_get(); // This frame's, still recording
+		scene->peek_pending = true;
 	}
 
 	if (!scene->static_done && !scene->static_pending)

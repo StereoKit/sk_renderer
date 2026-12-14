@@ -406,6 +406,12 @@ void skr_renderer_frame_end(skr_surface_t** opt_surfaces, uint32_t count) {
 	wgpuInstanceProcessEvents(_skr_wgpu.instance);
 }
 
+skr_err_ skr_renderer_frame_end_fd(skr_surface_t** opt_surfaces, uint32_t count, int32_t* out_sync_fd) {
+	skr_renderer_frame_end(opt_surfaces, count);
+	*out_sync_fd = -1;
+	return skr_err_unsupported; // WebGPU has no sync files
+}
+
 uint64_t skr_renderer_get_gpu_time_us(void) { return _gpu_time_us; }
 uint64_t skr_renderer_get_cpu_time_us(void) { return _cpu_time_us; }
 uint64_t skr_time_now_ns             (void) { return _skr_time_now_ns(); }

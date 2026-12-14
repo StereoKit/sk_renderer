@@ -137,6 +137,8 @@ typedef enum skr_use_ {
 	skr_use_compute_write = 1 << 4,
 	skr_use_compute_readwrite = skr_use_compute_read | skr_use_compute_write,
 	skr_use_uninitialized = 1 << 5,  // Created without data, skip zeroing; contents start undefined (WebGPU always zeroes)
+	skr_use_readback      = 1 << 6,  // GPU writes, skr_buffer_peek reads: CPU-cached memory where the device has it, for fast CPU reads. Not with dynamic
+	skr_use_export        = 1 << 7,  // Its own device memory, which skr_buffer_dma_fd shares as a DMA-BUF. Add readback when its reader is a CPU. Not with dynamic. Vulkan only
 } skr_use_;
 
 typedef enum skr_tex_fmt_ {
@@ -732,6 +734,7 @@ SKR_API uint32_t          skr_get_vk_video_decode_queue_family (void);  // UINT3
 SKR_API void              skr_get_vk_device_uuid               (uint8_t out_uuid[VK_UUID_SIZE]);
 SKR_API void              skr_vk_queue_lock                    (uint32_t queue_family);
 SKR_API void              skr_vk_queue_unlock                  (uint32_t queue_family);
+SKR_API int32_t           skr_buffer_dma_fd                    (const skr_buffer_t* buffer);  // DMA-BUF FD for a skr_use_export buffer's memory, which it starts at offset 0. Caller closes it; -1 if unsupported or not exported
 
 // Vulkan extension & feature requests. Register before skr_init; a request is
 // copied, persists across skr_shutdown/skr_init, and enables atomically when
@@ -799,7 +802,7 @@ SKR_API skr_err_          skr_buffer_create                (const void *opt_data
 SKR_API void              skr_buffer_destroy               (      skr_buffer_t* ref_buffer);  // Safe while queued or in-flight frames still use it, no wait needed. It frees once they finish
 SKR_API bool              skr_buffer_is_valid              (const skr_buffer_t*     buffer);
 SKR_API void              skr_buffer_set                   (      skr_buffer_t* ref_buffer, const void *data, uint32_t size_bytes);
-SKR_API void              skr_buffer_peek                  (const skr_buffer_t*     buffer, void *ref_buffer, uint32_t buffer_size);  // Copies out a dynamic buffer's contents without waiting: wait on the future of whatever wrote it first. WebGPU waits itself, so it's native only there
+SKR_API void              skr_buffer_peek                  (const skr_buffer_t*     buffer, void *ref_buffer, uint32_t buffer_size);  // Copies out a dynamic or readback buffer's contents without waiting: wait on the future of whatever wrote it first. WebGPU waits itself, so it's native only there
 SKR_API uint32_t          skr_buffer_get_size              (const skr_buffer_t*     buffer);
 SKR_API void              skr_buffer_set_name              (      skr_buffer_t* ref_buffer, const char* name);
 SKR_API skr_err_          skr_buffer_readback              (const skr_buffer_t*     buffer, skr_buffer_readback_t* out_readback);
@@ -945,9 +948,7 @@ SKR_API void              skr_render_list_add_indirect     (skr_render_list_t* r
 
 SKR_API void              skr_renderer_frame_begin         (void);
 SKR_API void              skr_renderer_frame_end           (skr_surface_t** opt_surfaces, uint32_t count);  // Submits the frame, with surface synchronization. Call before xrReleaseSwapchainImage: OpenXR needs the frame's writes queued first
-#ifdef SKR_VK
-SKR_API int32_t           skr_renderer_frame_fence_fd      (void);  // Sync FD for the calling thread's most recent submission; call on the frame-submitting thread to get the frame fence. Caller closes it; -1 if unsupported or nothing submitted
-#endif
+SKR_API skr_err_          skr_renderer_frame_end_fd        (skr_surface_t** opt_surfaces, uint32_t count, int32_t* out_sync_fd);  // skr_renderer_frame_end, plus a sync file that signals when the frame's GPU work is done, or -1 if it already is. Caller closes it. On failure, -1: wait skr_future_get instead. Unsupported without VK_KHR_external_semaphore_fd, and on WebGPU
 SKR_API void              skr_renderer_begin_pass          (skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask);
 SKR_API void              skr_renderer_end_pass            (void);
 SKR_API void              skr_renderer_set_global_tex      (const char* name, const skr_tex_t*    opt_tex);    // Fills every shader resource with this name that its material left at the shader's default. Not read by skr_compute_dispatch. NULL clears. Call from one thread at a time

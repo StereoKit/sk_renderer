@@ -25,6 +25,8 @@ skr_err_ skr_buffer_create(const void* opt_data, uint32_t size_count, uint32_t s
 	if (out_buffer == NULL)                  return skr_err_invalid_parameter;
 	memset(out_buffer, 0, sizeof(*out_buffer));
 	if (size_count == 0 || size_stride == 0) return skr_err_invalid_parameter;
+	if (use & skr_use_export)                return skr_err_unsupported; // WebGPU can't share buffers as DMA-BUFs
+	if ((use & skr_use_dynamic) && (use & skr_use_readback)) return skr_err_invalid_parameter;
 
 	uint64_t full_size = (uint64_t)size_count * size_stride;
 	if (full_size > UINT32_MAX) return skr_err_invalid_parameter;
@@ -138,6 +140,10 @@ bool skr_buffer_is_valid(const skr_buffer_t* buffer) {
 
 void skr_buffer_set(skr_buffer_t* ref_buffer, const void* data, uint32_t size_bytes) {
 	if (ref_buffer == NULL || ref_buffer->buffer == NULL || data == NULL) return;
+	if (!(ref_buffer->use & skr_use_dynamic)) {
+		skr_log(skr_log_critical, "skr_buffer_set only supports dynamic buffers");
+		return;
+	}
 	if (size_bytes > ref_buffer->size) size_bytes = ref_buffer->size;
 
 	if (_skr_cmd_recording()) {
@@ -180,6 +186,10 @@ static void _skr_on_map(WGPUMapAsyncStatus status, WGPUStringView message, void*
 // pollable paths instead.
 void skr_buffer_peek(const skr_buffer_t* buffer, void* ref_buffer, uint32_t buffer_size) {
 	if (buffer == NULL || buffer->buffer == NULL || ref_buffer == NULL) return;
+	if (!(buffer->use & (skr_use_dynamic | skr_use_readback))) {
+		skr_log(skr_log_critical, "skr_buffer_peek only supports dynamic and readback buffers");
+		return;
+	}
 	if (buffer_size > buffer->size) buffer_size = buffer->size;
 	uint64_t copy_size = (buffer_size + 3) & ~3ull;
 
