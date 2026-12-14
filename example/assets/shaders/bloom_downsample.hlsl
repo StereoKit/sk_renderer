@@ -1,62 +1,71 @@
 //--name = bloom_downsample
-// Bloom downsample shader using 13-tap tent filter
-// Based on technique from https://www.froyok.fr/blog/2021-12-ue4-custom-bloom/
+// 5-tap Dual-Kawase [1,3,3,1] bilinear downsample. FIRST_PASS specializes pass 0
+// with soft-knee prefilter, viewport clamping, and Karis average.
 
-cbuffer BloomParams : register(b0) {
-	float2 texel_size;  // 1.0 / source_resolution
-	float  radius;      // Bloom radius parameter (0.7-0.85 recommended)
-	uint   _pad;
+[[vk::constant_id(0)]] const bool FIRST_PASS = false;
+
+float4 uv_bounds;       // xy = uv_scale, zw = uv_max (FIRST_PASS only)
+float4 curve;           // x = threshold, y = threshold - knee, z = 2*knee, w = 0.25/knee
+float2 src_texel_size;
+float2 _pad;
+
+Texture2D    source_tex   : register(t0);
+SamplerState source_tex_s : register(s0);
+
+struct psIn {
+	float4 pos : SV_POSITION;
+	float2 uv  : TEXCOORD0;
 };
 
-RWTexture2D<float4> source_tex : register(u1);  // Read-only source (using storage image)
-RWTexture2D<float4> dest_tex   : register(u2);  // Write destination
-
-// Helper function to read texture with bounds checking
-float4 read_tex(int2 pos, int2 size) {
-	pos.x = clamp(pos.x, 0, size.x - 1);
-	pos.y = clamp(pos.y, 0, size.y - 1);
-	return source_tex[pos];
+psIn vs(uint id : SV_VertexID) {
+	psIn o;
+	o.uv  = float2(id & 2, (id << 1) & 2);
+	o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+	return o;
 }
 
-// 13-tap tent filter downsampling using direct texture loads
-// Sample pattern (each number is a tap):
-//   a - b - c
-//   - d - e -
-//   f - g - h
-//   - i - j -
-//   k - l - m
-[numthreads(8, 8, 1)]
-void cs(uint3 thread_id : SV_DispatchThreadID) {
-	// Source position at center of 2x2 block for proper downsampling
-	int2 src_pos = int2(thread_id.xy) * 2 + int2(1, 1);
-	uint src_width, src_height;
-	source_tex.GetDimensions(src_width, src_height);
-	int2 src_size = int2(src_width, src_height);
+float _luma(float3 c) {
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
 
-	// 13 taps arranged in a tent pattern, 1 pixel offset for proper downsampling
-	float4 a = read_tex(src_pos + int2(-2, -2), src_size);
-	float4 b = read_tex(src_pos + int2( 0, -2), src_size);
-	float4 c = read_tex(src_pos + int2( 2, -2), src_size);
+float3 _prefilter(float3 c) {
+	float br   = max(c.r, max(c.g, c.b));
+	float rq   = clamp(br - curve.y, 0.0, curve.z);
+	float soft = rq * rq * curve.w;
+	float w    = max(soft, br - curve.x) / max(br, 1e-5);
+	return c * w;
+}
 
-	float4 d = read_tex(src_pos + int2(-1, -1), src_size);
-	float4 e = read_tex(src_pos + int2( 1, -1), src_size);
+float3 _tap(float2 uv, float2 offset) {
+	if (FIRST_PASS) {
+		float3 c = source_tex.SampleLevel(source_tex_s, min(uv + offset, uv_bounds.zw), 0).rgb;
+		return _prefilter(c);
+	}
+	return source_tex.SampleLevel(source_tex_s, uv + offset, 0).rgb;
+}
 
-	float4 f = read_tex(src_pos + int2(-2,  0), src_size);
-	float4 g = read_tex(src_pos + int2( 0,  0), src_size);
-	float4 h = read_tex(src_pos + int2( 2,  0), src_size);
+// 5 bilinear taps (center + 4 corners at +-1 texel) form a [1,3,3,1] tent over 4x4 texels
+float4 ps(psIn input) : SV_TARGET {
+	float2 uv = FIRST_PASS ? (input.uv * uv_bounds.xy) : input.uv;
+	float2 t  = src_texel_size;
 
-	float4 i = read_tex(src_pos + int2(-1,  1), src_size);
-	float4 j = read_tex(src_pos + int2( 1,  1), src_size);
+	float3 c  = _tap(uv, float2( 0.0,  0.0));
+	float3 tl = _tap(uv, float2(-t.x, -t.y));
+	float3 tr = _tap(uv, float2( t.x, -t.y));
+	float3 bl = _tap(uv, float2(-t.x,  t.y));
+	float3 br = _tap(uv, float2( t.x,  t.y));
 
-	float4 k = read_tex(src_pos + int2(-2,  2), src_size);
-	float4 l = read_tex(src_pos + int2( 0,  2), src_size);
-	float4 m = read_tex(src_pos + int2( 2,  2), src_size);
+	float3 result;
+	if (FIRST_PASS) {
+		float wc  = 0.5   / (1.0 + _luma(c));
+		float wtl = 0.125 / (1.0 + _luma(tl));
+		float wtr = 0.125 / (1.0 + _luma(tr));
+		float wbl = 0.125 / (1.0 + _luma(bl));
+		float wbr = 0.125 / (1.0 + _luma(br));
+		result    = (c * wc + tl * wtl + tr * wtr + bl * wbl + br * wbr) / max(wc + wtl + wtr + wbl + wbr, 1e-5);
+	} else {
+		result = c * 0.5 + (tl + tr + bl + br) * 0.125;
+	}
 
-	// Weighted average (tent filter)
-	// Center gets highest weight, edges get lowest
-	float4 result = (d + e + i + j + g) * 0.5; // = 2.5
-	result += (a + b + c + f + h + k + l + m) * 0.125; // = 1
-	result /= 3.5;
-
-	dest_tex[thread_id.xy] = result;
+	return float4(result, 1.0);
 }

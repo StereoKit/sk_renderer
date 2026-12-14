@@ -1,41 +1,44 @@
 //--name = bloom_composite
-// Final bloom composite - adds bloom to original scene
+// Fullscreen blit that fuses the final upsample (mip 1 -> mip 0) with additive
+// scene composite, avoiding an extra half-res write and readback pass.
 
-cbuffer BloomParams : register(b1, space0) {
-	float bloom_strength;
-	float _pad0;
-	float _pad1;
-	float _pad2;
-};
+float2 uv_scale;
+float2 uv_clamp;
+float2 tap_offset;
+float  scatter;
+float  bloom_strength;
 
-Texture2D    scene_tex      : register(t0);
-SamplerState scene_sampler  : register(s0);
-Texture2D    bloom_tex      : register(t2);
-SamplerState bloom_sampler  : register(s2);
-
-struct vsIn {
-	float3 pos    : SV_POSITION;
-	float3 normal : NORMAL;
-	float2 uv     : TEXCOORD0;
-	float4 color  : COLOR;
-};
+Texture2D    scene_tex   : register(t0);
+SamplerState scene_tex_s : register(s0);
+Texture2D    high_tex    : register(t1);
+SamplerState high_tex_s  : register(s1);
+Texture2D    low_tex     : register(t2);
+SamplerState low_tex_s   : register(s2);
 
 struct psIn {
 	float4 pos : SV_POSITION;
 	float2 uv  : TEXCOORD0;
 };
 
-psIn vs(vsIn input) {
-	psIn output;
-	output.pos = float4(input.pos.xy,0,1);
-	output.uv  = input.uv;
-	return output;
+psIn vs(uint id : SV_VertexID) {
+	psIn o;
+	o.uv  = float2(id & 2, (id << 1) & 2);
+	o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+	return o;
 }
 
 float4 ps(psIn input) : SV_TARGET {
-	float4 scene = scene_tex.Sample(scene_sampler, input.uv);
-	float4 bloom = bloom_tex.Sample(bloom_sampler, input.uv);
+	float2 scene_uv = min(input.uv * uv_scale, uv_clamp);
+	float4 scene    = scene_tex.SampleLevel(scene_tex_s, scene_uv, 0);
+	float3 high     = high_tex.SampleLevel(high_tex_s, input.uv, 0).rgb;
 
-	// Additive blend with strength control
-	return scene + bloom * bloom_strength;
+	float2 d   = tap_offset;
+	float3 low = (
+		low_tex.SampleLevel(low_tex_s, input.uv + float2(-d.x, -d.y), 0).rgb +
+		low_tex.SampleLevel(low_tex_s, input.uv + float2( d.x, -d.y), 0).rgb +
+		low_tex.SampleLevel(low_tex_s, input.uv + float2(-d.x,  d.y), 0).rgb +
+		low_tex.SampleLevel(low_tex_s, input.uv + float2( d.x,  d.y), 0).rgb) * 0.25;
+
+	float3 bloom = lerp(high, low, scatter);
+	return float4(scene.rgb + bloom * bloom_strength, scene.a);
 }

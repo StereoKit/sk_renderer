@@ -31,7 +31,6 @@
 #endif
 
 const bool enable_offscreen       = false;
-const bool enable_bloom           = false;
 const bool enable_stereo          = true;
 enum resolve_mode_ {
 	resolve_mode_normal,         // No postfx, auto resolve
@@ -50,9 +49,10 @@ enum resolve_mode_ {
 	                             // color as a tile attachment with a 4px apron (kernel capped there)
 	resolve_mode_halation,       // Film halation: a blit that convolves the scene's clipped highlights
 	                             // with a derived per-wavelength PSF. No extensions.
+	resolve_mode_bloom,          // Progressive downsample/upsample bloom over the readable scene target
 	resolve_mode_max,
 };
-const char* resolve_mode_names[] = { "Normal", "Auto Resolve + Invert", "Auto Resolve + Invert x2", "Manual Resolve + Invert", "Wide Kernel Resolve", "OLED Subpixel Resolve", "Depth Fog PostFX", "Depth Fog PostFX (MS depth)", "Depth Fog + Scatter (QCOM)", "Fog Scatter On-Tile (QCOM)", "Halation Blit" };
+const char* resolve_mode_names[] = { "Normal", "Auto Resolve + Invert", "Auto Resolve + Invert x2", "Manual Resolve + Invert", "Wide Kernel Resolve", "OLED Subpixel Resolve", "Depth Fog PostFX", "Depth Fog PostFX (MS depth)", "Depth Fog + Scatter (QCOM)", "Fog Scatter On-Tile (QCOM)", "Halation Blit", "Bloom" };
 // The mode combo walks this array to resolve_mode_max, so a missing name is an
 // out of bounds read rather than a blank entry.
 _Static_assert(sizeof(resolve_mode_names) / sizeof(resolve_mode_names[0]) == resolve_mode_max, "resolve_mode_names needs an entry per resolve_mode_");
@@ -122,6 +122,10 @@ struct app_t {
 	float          hal_clip_knee;
 	float          hal_clip_range;
 	float          hal_dye[4];
+
+	// Bloom (compute downsample/upsample pyramid + composite blit)
+	bloom_t          bloom;
+	bloom_settings_t bloom_settings;
 
 	// Manual MSAA resolve
 	skr_shader_t   resolve_shader;
@@ -225,6 +229,7 @@ static void _create_render_targets(app_t* app, int32_t width, int32_t height, sk
 	bool fog_scatter     = (app->resolve_mode == resolve_mode_fog_scatter);
 	bool fog_tile        = (app->resolve_mode == resolve_mode_fog_tile);
 	bool halation        = (app->resolve_mode == resolve_mode_halation);
+	bool bloom           = (app->resolve_mode == resolve_mode_bloom);
 	bool separate_pass   = wide_kernel || oled_subpixel;
 	skr_tex_flags_ msaa_flags = skr_tex_flags_writeable
 		| (manual_resolve ? skr_tex_flags_input_attachment : 0)
@@ -257,13 +262,10 @@ static void _create_render_targets(app_t* app, int32_t width, int32_t height, sk
 				linear_clamp,
 				(skr_vec3i_t){render_w, render_h, 1}, 1, 1, NULL, &app->upscale_target);
 		}
-	} else if (halation) {
-		// Halation blits from this with a wide tap kernel, so the scene has to
-		// land in a sampleable target rather than staying transient. Geometry
-		// writes it at 1x, the MSAA resolve lands in it otherwise — which is
-		// why it takes render_target's format and not offscreen_format: a
-		// resolve attachment has to match the format of its color attachment,
-		// and color_msaa follows the render target here.
+	} else if (halation || bloom) {
+		// Halation and bloom sample the finished scene as a texture, so it must
+		// land in a sampleable target rather than staying transient. It matches
+		// render_target's format so MSAA resolve stays compatible with color_msaa.
 		skr_tex_create(render_target->format,
 			skr_tex_flags_readable | skr_tex_flags_writeable,
 			linear_clamp,
@@ -310,6 +312,7 @@ static void _destroy_render_targets(app_t* app) {
 	skr_tex_destroy(&app->upscale_target);
 	skr_tex_destroy(&app->fog_scatter_target);
 	skr_tex_destroy(&app->scene_color);
+	bloom_free_targets(&app->bloom);
 }
 
 static void _switch_scene(app_t* app, int32_t new_index) {
@@ -441,6 +444,14 @@ app_t* app_create(int32_t start_scene) {
 		skr_material_get_param(&app->halation_mat, "clip_range",     sksc_shader_var_float, 1, &app->hal_clip_range);
 		skr_material_get_param(&app->halation_mat, "dye_absorb",     sksc_shader_var_float, 4,  app->hal_dye);
 	}
+	app->bloom_settings = (bloom_settings_t){
+		.strength  = 0.45f,
+		.threshold = 0.75f,
+		.soft_knee = 0.50f,
+		.radius    = 1.00f,
+		.scatter   = 0.65f,
+	};
+	bloom_create(BLOOM_MAX_MIPS, &app->bloom);
 	app->resolve_shader = su_shader_load("shaders/msaa_resolve.hlsl.sks", "msaa_resolve");
 	if (skr_shader_is_valid(&app->resolve_shader)) {
 		skr_material_create((skr_material_info_t){
@@ -578,10 +589,7 @@ void app_destroy(app_t* app) {
 		skr_shader_destroy(&app->upscale_shader);
 	}
 
-	// Destroy bloom
-	if (enable_bloom) {
-		bloom_destroy();
-	}
+	bloom_destroy(&app->bloom);
 
 	// Shutdown scene utilities (stops asset loading thread)
 	su_shutdown();
@@ -645,11 +653,6 @@ static void app_resize(app_t* app, int32_t width, int32_t height, skr_tex_t* ren
 
 	// Create new render targets
 	_create_render_targets(app, width, height, render_target);
-
-	// Recreate bloom textures
-	if (enable_bloom) {
-		bloom_resize(width, height);
-	}
 }
 
 void app_update(app_t* app, float delta_time) {
@@ -707,9 +710,6 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 		if (app->current_width == 0) {
 			// First time - create render targets
 			_create_render_targets(app, width, height, render_target);
-			if (enable_bloom) {
-				bloom_create(width, height, 7);
-			}
 		} else {
 			// Resize
 			app_resize(app, width, height, render_target);
@@ -785,9 +785,10 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 	// must fall back to plain rendering there.
 	bool use_fog_scatter    = (app->resolve_mode == resolve_mode_fog_scatter)   && skr_material_is_valid(&app->fog_density_mat) && skr_material_is_valid(&app->fog_scatter_mat);
 	bool use_fog_tile       = (app->resolve_mode == resolve_mode_fog_tile)      && skr_material_is_valid(&app->fog_tile_mat);
-	// Halation is not a postfx: it needs neighbours, so it reads the finished
-	// scene as a texture in a blit rather than a pixel-local subpass.
+	// Halation and bloom need neighbours, so they read the finished scene as
+	// a texture rather than a pixel-local subpass.
 	bool use_halation       = (app->resolve_mode == resolve_mode_halation)      && skr_material_is_valid(&app->halation_mat);
+	bool use_bloom          = (app->resolve_mode == resolve_mode_bloom)         && bloom_is_valid(&app->bloom);
 	bool use_postfx         = ((app->resolve_mode == resolve_mode_auto_postfx)  && skr_material_is_valid(&app->postfx_mat)) || use_chain_postfx || use_depth_fog || use_depth_fog_ms || use_fog_scatter || use_fog_tile;
 	bool use_manual_resolve = (app->resolve_mode == resolve_mode_manual_postfx) && app->msaa > 1 && skr_material_is_valid(&app->resolve_mat);
 	bool use_wide_kernel    = (app->resolve_mode == resolve_mode_wide_kernel)   && app->msaa > 1 && skr_material_is_valid(&app->wide_resolve_mat);
@@ -798,9 +799,9 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 	// goes to upscale_target (a separate readable texture) to avoid aliasing in the framebuffer.
 	skr_tex_t* upscale_src = NULL;  // What the upscale blit reads from (NULL = no upscale)
 	if (needs_upscale)
-		// Fog scatter and halation always blit into upscale_target: their blit
-		// source is scene_color / the prepass, which it must not write back to.
-		upscale_src = ((use_postfx && app->msaa > 1) || use_fog_scatter || use_halation) ? &app->upscale_target : &app->scene_color;
+		// Fog scatter, halation, and bloom always write into upscale_target so
+		// their blit does not read and write scene_color simultaneously.
+		upscale_src = ((use_postfx && app->msaa > 1) || use_fog_scatter || use_halation || use_bloom) ? &app->upscale_target : &app->scene_color;
 
 	skr_tex_t* final_output = needs_upscale ? upscale_src : render_target;
 
@@ -830,7 +831,7 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 		// Halation renders the scene into scene_color like the offscreen path
 		// does, then blits it to final_output — it samples neighbours, so the
 		// scene has to be a texture by the time it runs.
-		bool to_scene_color = enable_offscreen || needs_upscale || use_halation;
+		bool to_scene_color = enable_offscreen || needs_upscale || use_halation || use_bloom;
 		color_target   = (app->msaa > 1) ? &app->color_msaa : (to_scene_color ? &app->scene_color : render_target);
 		resolve_target = (app->msaa > 1) ? (to_scene_color ? &app->scene_color : render_target) : NULL;
 	}
@@ -910,9 +911,9 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 		skr_renderer_blit(&app->halation_mat, final_output, (skr_recti_t){0, 0, view_w, view_h});
 	}
 
-	// Post-processing (operates at render resolution, before upscale)
-	if (enable_offscreen && enable_bloom) {
-		bloom_apply(&app->scene_color, final_output, 1.0f, 4.0f, 0.75f);
+	// Bloom: progressive downsample/upsample pyramid + additive composite blit
+	if (use_bloom) {
+		bloom_apply(&app->bloom, &app->scene_color, final_output, (skr_vec2i_t){view_w, view_h}, app->bloom_settings);
 	}
 
 	// Upscale: offscreen → swapchain at full window resolution
@@ -930,7 +931,7 @@ void app_render(app_t* app, skr_tex_t* render_target, int32_t width, int32_t hei
 	// ImGui: always renders to swapchain at native resolution (sharp UI)
 	skr_gpu_scope_begin("UI");
 	skr_tex_t* imgui_target = upscale_src ? render_target
-		: (use_postfx || use_manual_resolve || use_wide_kernel || use_oled_subpixel || use_halation) ? render_target
+		: (use_postfx || use_manual_resolve || use_wide_kernel || use_oled_subpixel || use_halation || use_bloom) ? render_target
 		: (resolve_target ? resolve_target : color_target);
 	skr_renderer_begin_pass(imgui_target, NULL, NULL, skr_clear_none, (skr_vec4_t){0}, 1.0f, 0, 0x1, 0x1);
 	skr_renderer_set_viewport((skr_rect_t ){0, 0, (float)width, (float)height});
@@ -1113,8 +1114,7 @@ void app_render_imgui(app_t* app, skr_tex_t* render_target, int32_t width, int32
 		skr_mem_get_stats(&mem);
 		igText("GPU memory: %.1f MB used, %.1f MB reserved", mem.used_bytes / 1048576.0, mem.reserved_bytes / 1048576.0);
 	}
-	if (app->msaa > 1)
-		igCombo_Str_arr("Resolve Mode", &app->resolve_mode, resolve_mode_names, resolve_mode_max, 0);
+	igCombo_Str_arr("Resolve Mode", &app->resolve_mode, resolve_mode_names, resolve_mode_max, 0);
 
 	// Presentation. Present mode is only reachable from the command line;
 	// vsync'd FIFO is the only mode worth pacing.
@@ -1123,6 +1123,12 @@ void app_render_imgui(app_t* app, skr_tex_t* render_target, int32_t width, int32
 		if (igCombo_Str_arr("Run ahead", &run_ahead, run_ahead_names, pacer_run_ahead_max, 0)) app->run_ahead = (pacer_run_ahead_)run_ahead;
 		igText("%s, refresh %.2f Hz", pacer_present_mode_names[app->present_mode], app->refresh_hz);
 	}
+	bool msaa_only = app->resolve_mode == resolve_mode_manual_postfx
+		|| app->resolve_mode == resolve_mode_wide_kernel
+		|| app->resolve_mode == resolve_mode_oled_subpixel
+		|| app->resolve_mode == resolve_mode_depth_fog_ms;
+	if (msaa_only && app->msaa <= 1)
+		igTextColored((ImVec4){1.0f, 0.45f, 0.35f, 1.0f}, "Needs MSAA > 1\n(renders without postfx here)");
 	if (app->resolve_mode == resolve_mode_fog_scatter && !app->fog_scatter_qcom)
 		igText("Scatter: 9-tap fallback\n(no VK_QCOM_image_processing)");
 	if (app->resolve_mode == resolve_mode_fog_tile && !skr_material_is_valid(&app->fog_tile_mat))
@@ -1142,6 +1148,15 @@ void app_render_imgui(app_t* app, skr_tex_t* render_target, int32_t width, int32
 		igSliderFloat ("Clip Knee",   &app->hal_clip_knee,   0.0f, 1.0f,   "%.2f", 0);
 		igSliderFloat ("Clip Range",  &app->hal_clip_range,  1.0f, 24.0f,  "%.1f", 0);
 		igSliderFloat3("Dye Absorb",  app->hal_dye,          0.0f, 3.0f,   "%.2f", 0);
+	}
+	if (app->resolve_mode == resolve_mode_bloom && bloom_is_valid(&app->bloom)) {
+		igSeparator();
+		igText("Bloom");
+		igSliderFloat("Strength",  &app->bloom_settings.strength,  0.0f,  2.0f, "%.2f", 0);
+		igSliderFloat("Threshold", &app->bloom_settings.threshold, 0.0f,  2.0f, "%.2f", 0);
+		igSliderFloat("Soft Knee", &app->bloom_settings.soft_knee, 0.0f,  1.0f, "%.2f", 0);
+		igSliderFloat("Radius",    &app->bloom_settings.radius,    0.25f, 2.0f, "%.2f", 0);
+		igSliderFloat("Scatter",   &app->bloom_settings.scatter,   0.0f,  1.0f, "%.2f", 0);
 	}
 
 	float gpu_ms   = skr_renderer_get_gpu_time_us() / 1000.0f;
