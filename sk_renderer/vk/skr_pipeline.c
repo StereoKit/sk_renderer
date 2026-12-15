@@ -1260,6 +1260,9 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 	// 0→1 edge rather than emitting a duplicate (0→1) dependency.
 	bool sp1_reads_depth      = (key->flags & skr_rp_flag_resolve_subpass) ? resolve_reads : reads_depth;
 	bool color_discard_writes = !_skr_vk.has_store_op_none; // STORE_OP_DONT_CARE counts as a color write at subpass end
+	// Under multiview, input-attachment reads only touch the current view;
+	// VIEW_LOCAL lets tilers merge subpasses per view instead of syncing across eyes.
+	VkDependencyFlags subpass_dep_flags = VK_DEPENDENCY_BY_REGION_BIT | (key->view_mask ? VK_DEPENDENCY_VIEW_LOCAL_BIT : 0);
 	VkMemoryBarrier2 tile_read_barriers[SKR_POSTFX_MAX_SUBPASSES];
 	for (uint32_t s = 0; s + 1 < subpass_count; s++) {
 		bool add_depth = (s == 0) && sp1_reads_depth;
@@ -1291,7 +1294,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 			.dstStageMask    = (VkPipelineStageFlags)dst_s,
 			.srcAccessMask   = (VkAccessFlags)src_a,
 			.dstAccessMask   = (VkAccessFlags)dst_a,
-			.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+			.dependencyFlags = subpass_dep_flags,
 		};
 	}
 
@@ -1308,7 +1311,7 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 				.srcAccessMask   = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
 				                 | (resolve_depth ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0),
 				.dstAccessMask   = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-				.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+				.dependencyFlags = subpass_dep_flags,
 			};
 		}
 	}
@@ -1914,6 +1917,10 @@ static VkPipeline _skr_pipeline_create(int32_t material_idx, int32_t renderpass_
 		.pDynamicStates    = dynamic_states,
 	};
 
+	// Only subpass 0 ever carries a depth/stencil attachment; omit the state
+	// on depth-less subpasses (resolve, postfx, blits) per Vulkan spec.
+	bool subpass_has_depth = rp_key->subpass_index == 0 && rp_key->depth_format != VK_FORMAT_UNDEFINED;
+
 	// Create pipeline
 	VkGraphicsPipelineCreateInfo pipeline_info = {
 		.sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -1924,7 +1931,7 @@ static VkPipeline _skr_pipeline_create(int32_t material_idx, int32_t renderpass_
 		.pViewportState      = &viewport_state,
 		.pRasterizationState = &rasterizer,
 		.pMultisampleState   = &multisampling,
-		.pDepthStencilState  = &depth_stencil,
+		.pDepthStencilState  = subpass_has_depth ? &depth_stencil : NULL,
 		.pColorBlendState    = &color_blending,
 		.pDynamicState       = &dynamic_state,
 		.layout              = layout,
