@@ -1232,7 +1232,8 @@ static VkRenderPass _skr_pipeline_create_multisubpass_renderpass(const skr_pipel
 		VkPipelineStageFlags dst_stage  = _skr_first_use_dep[sp_first[sp]].dst_stage;
 		VkAccessFlags        src_access = _skr_first_use_dep[sp_first[sp]].src_access;
 		VkAccessFlags        dst_access = _skr_first_use_dep[sp_first[sp]].dst_access;
-		if (sp_first[sp] == _skr_first_output && reads_depth) {
+		bool sp_reads_depth = (sp == 1 && (key->flags & skr_rp_flag_resolve_subpass)) ? resolve_reads : reads_depth;
+		if (sp_reads_depth) {
 			src_stage  |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 			dst_stage  |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 			src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;

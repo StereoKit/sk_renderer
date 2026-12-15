@@ -628,7 +628,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			if (buffer->type & skr_buffer_type_vertex)               usage |= _skr_write_usage_vertex;
 			if (buffer->type & skr_buffer_type_index)                usage |= _skr_write_usage_index;
 			if (buffer->type & skr_buffer_type_constant)             usage |= _skr_write_usage_uniform;
-			if (buffer->use  & (skr_use_readback | skr_use_export))  usage |= _skr_write_usage_host;
+			if (buffer->use  & (skr_use_dynamic | skr_use_readback | skr_use_export)) usage |= _skr_write_usage_host;
 			ref_writes->write_usage |= usage;
 			if (graphics) ref_writes->draw_reads = true;
 		} break;

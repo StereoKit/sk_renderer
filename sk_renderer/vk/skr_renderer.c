@@ -433,7 +433,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 		.depth_format    = depth                                           ? skr_tex_fmt_to_native(depth->format)         : VK_FORMAT_UNDEFINED,
 		.resolve_format  = resolve                                         ? skr_tex_fmt_to_native(resolve->format)       : VK_FORMAT_UNDEFINED,
 		.samples         = color ? color->samples : (depth ? depth->samples : VK_SAMPLE_COUNT_1_BIT),
-		.depth_store_op  = (depth && (depth->flags & skr_tex_flags_readable)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.depth_store_op  = (depth && ((depth->flags & skr_tex_flags_readable) || depth->is_external)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
 		.color_load_op   = _skr_color_load_op(clear),
 		.flags           = _skr_depth_load_flags(depth, clear),
 		.view_mask        = view_mask,
@@ -1233,7 +1233,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 		                                                              ? skr_rp_flag_custom_resolve     : 0)
 		                     | _skr_depth_load_flags(has_depth ? depth : NULL, pass->clear),
 		.tile_apron          = { (uint8_t)tile_apron[0], (uint8_t)tile_apron[1] },
-		.depth_store_op      = (has_depth && (depth->flags & skr_tex_flags_readable)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.depth_store_op      = (has_depth && ((depth->flags & skr_tex_flags_readable) || depth->is_external)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
 		.color_load_op       = _skr_color_load_op(pass->clear),
 		.view_mask           = view_mask,
 		.correlation_mask    = correlation,
