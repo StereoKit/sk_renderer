@@ -119,7 +119,7 @@ static void _skr_compute_record(const skr_compute_t* compute, const skr_material
 	pass_desc.timestampWrites = _skr_timer_pass_writes(&ts);
 	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(_skr_cmd_get(), &pass_desc);
 	wgpuComputePassEncoderSetPipeline (pass, compute->pipeline);
-	if (split) wgpuComputePassEncoderSetBindGroup(pass, 0, _skr_shared_group(), 2, (uint32_t[2]){0, 0});
+	if (split) wgpuComputePassEncoderSetBindGroup(pass, 0, _skr_shared_group(false, false), 2, (uint32_t[2]){0, 0});
 	wgpuComputePassEncoderSetBindGroup(pass, split ? 1 : 0, bind_group, dyn_count, dyn_offsets);
 	if (opt_indirect) wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass, opt_indirect->buffer, 0);
 	else              wgpuComputePassEncoderDispatchWorkgroups        (pass, x, y, z);

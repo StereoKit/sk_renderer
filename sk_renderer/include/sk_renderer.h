@@ -425,11 +425,10 @@ typedef struct skr_present_info_t {
 	skr_timing_source_ source;
 } skr_present_info_t;
 
-// Timing of the most recently completed renderer frame, on the
-// skr_time_now_ns clock.
 // Arguments of one indirect draw, as a GPU buffer holds them for
-// skr_render_list_add_indirect. first_instance must stay 0 on devices without
-// drawIndirectFirstInstance.
+// skr_render_list_add_indirect. Keep first_instance at 0: devices without
+// drawIndirectFirstInstance, and WebGPU without indirect-first-instance, don't
+// support others.
 typedef struct skr_draw_indexed_args_t {
 	uint32_t index_count;
 	uint32_t instance_count;
@@ -452,6 +451,8 @@ typedef struct skr_gpu_scope_t {
 	uint32_t depth;    // nesting level, 0 = outermost
 } skr_gpu_scope_t;
 
+// Timing of the most recently completed renderer frame, on the
+// skr_time_now_ns clock.
 typedef struct skr_frame_timing_t {
 	uint64_t cpu_begin_ns; // skr_renderer_frame_begin
 	uint64_t cpu_end_ns;   // skr_renderer_frame_end, after submit

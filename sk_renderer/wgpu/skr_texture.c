@@ -7,10 +7,6 @@
 #include <stddef.h>
 
 ///////////////////////////////////////////////////////////////////////////////
-// Format block info — backend-independent data, mirrors the Vulkan table
-
-
-///////////////////////////////////////////////////////////////////////////////
 // Samplers
 
 static WGPUAddressMode _skr_address_mode(skr_tex_address_ address) {
@@ -769,7 +765,7 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 				.aspect          = WGPUTextureAspect_All,
 			};
 			WGPUTextureView dst_view = wgpuTextureCreateView(ref_tex->texture, &dst_desc);
-			_skr_fullscreen_pass(encoder, dst_view, WGPULoadOp_Clear, NULL, pipeline, 0, bind_group, dyn_offsets, dyn_count);
+			_skr_fullscreen_pass(encoder, dst_view, WGPULoadOp_Clear, NULL, pipeline, 0, 0, bind_group, dyn_offsets, dyn_count);
 			wgpuTextureViewRelease(dst_view);
 		}
 		wgpuBindGroupRelease(bind_group);
@@ -854,12 +850,6 @@ bool skr_tex_fmt_is_supported(skr_tex_fmt_ format, skr_tex_flags_ flags, int32_t
 	}
 	return true;
 }
-
-///////////////////////////////////////////////////////////////////////////////
-// Mip math — backend-independent, mirrors the Vulkan implementations
-
-
-
 
 ///////////////////////////////////////////////////////////////////////////////
 

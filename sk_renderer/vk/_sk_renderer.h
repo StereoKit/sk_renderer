@@ -183,6 +183,7 @@ typedef struct {
 	uint32_t               write_ct;
 	uint32_t               buffer_ct;
 	uint32_t               image_ct;
+	bool                   draw_reads; // a draw reads memory a dispatch may write, see _skr_cmd_note_draw_reads
 	_skr_dyn_offsets_t     dyn;
 } _skr_desc_writes_t;
 
@@ -205,10 +206,9 @@ typedef struct {
 
 ///////////////////////////////////////////////////////////////////////////////
 
-// Other threads read generation and the fence under the queue mutex, and a
-#define _SKR_SHARED_POOL_MAX  8
 #define _SKR_SHARED_POOL_SETS 128
 
+// Other threads read generation and the fence under the queue mutex, and a
 // blocking wait holds `waiters` instead, so the owner can only reset or
 // destroy the fence when neither is in progress
 typedef struct {
@@ -217,7 +217,7 @@ typedef struct {
 	skr_destroy_list_t    destroy_list;
 	uint64_t              generation;   // Starts at 1 and never resets, so a stale future can't match a reused slot
 	_skr_atomic(uint32_t) waiters;      // Threads blocked in skr_future_wait on this fence
-	VkDescriptorPool      shared_pools[_SKR_SHARED_POOL_MAX]; // set 0 for the slot's lists, reset when the slot is reused
+	VkDescriptorPool*     shared_pools; // set 0 for the slot's lists, reset when the slot is reused, grown as a frame needs
 	uint32_t              shared_pool_count;
 	uint32_t              shared_pool_cur;
 } _skr_cmd_ring_slot_t;
@@ -276,6 +276,7 @@ typedef struct {
 	int8_t                     param_idx;    // infos entry of the material params, -1 = none
 	uint8_t                    dyn_count;
 	bool                       note_writes;  // binds storage that graphics stages write
+	bool                       note_reads;   // binds memory a dispatch may write
 	uint8_t                    pool;         // index into _skr_desc_cache_t.pools
 } _skr_desc_cache_entry_t;
 
@@ -301,6 +302,7 @@ typedef struct {
 	uint32_t               pending_draw;    // _skr_write_ bits recorded here but not yet visible to draws
 	uint32_t               pending_compute; // the same, for dispatches
 	uint32_t               pending_host;    // the same, for host reads after submit
+	bool                   draw_reads;      // draws here read memory a dispatch may write, ordered at submit
 	bool                   alive;
 } _skr_vk_thread_t;
 
@@ -445,9 +447,7 @@ typedef struct {
 
 	// Current render pass (for pipeline lookup)
 	int32_t                  current_renderpass_idx;
-	skr_tex_t*               current_color_texture;    // Track color texture for layout transitions
-	skr_tex_t*               current_depth_texture;    // Track depth texture for layout transitions
-	skr_tex_t*               current_resolve_texture;  // Track resolve target for layout transitions
+	bool                     in_pass;                  // Between skr_renderer_begin_pass and end_pass, where scopes can't write timestamps
 
 	// Command system
 	bool                     has_dedicated_transfer;
@@ -477,7 +477,7 @@ extern _skr_vk_t _skr_vk;
 // reused once an object is destroyed; these never are, so caches key on them.
 static inline uint64_t _skr_uid_new(void) { return _skr_add_u64(&_skr_vk.next_uid, 1) + 1; }
 
-// skshaderc moves system and instance data to set 0 in shaders with these stages
+// The loader moves system and instance data to set 0 in shaders with these stages
 static inline bool _skr_shader_split(const skr_shader_t* shader) { return shader->vertex_stage.shader != VK_NULL_HANDLE || shader->pixel_stage.shader != VK_NULL_HANDLE; }
 static inline uint32_t _skr_shader_material_set(const skr_shader_t* shader) { return _skr_shader_split(shader) ? SKSC_SET_MATERIAL : SKSC_SET_SHARED; }
 
@@ -614,6 +614,7 @@ typedef enum {
 	_skr_write_graphics = 1 << 1, // vertex/fragment storage writes
 } _skr_write_;
 void                  _skr_cmd_note_writes                  (uint32_t writes);
+void                  _skr_cmd_note_draw_reads              (void); // storage buffers, compute textures or indirect args: later submissions' dispatches wait for these draws
 void                  _skr_cmd_flush_writes                 (VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
 #define _SKR_FLUSH_FOR_DRAW_STAGES   (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
 #define _SKR_FLUSH_FOR_DRAW_ACCESS   (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)

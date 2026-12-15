@@ -169,6 +169,7 @@ void skr_render_list_add_indexed(skr_render_list_t* ref_list, skr_mesh_t* mesh, 
 
 void skr_render_list_add_indirect(skr_render_list_t* ref_list, skr_mesh_t* mesh, skr_material_t* material, const skr_buffer_t* args, uint32_t args_offset, uint32_t draw_count) {
 	if (ref_list == NULL || mesh == NULL || material == NULL || args == NULL || draw_count == 0) return;
+	if (!_skr_indirect_args_fit(args->size, args->type, args_offset, draw_count, mesh->index_buffer.buffer != NULL)) return;
 
 	if (ref_list->indirect_count >= ref_list->indirect_capacity) {
 		ref_list->indirect_capacity = ref_list->indirect_capacity == 0 ? 4 : ref_list->indirect_capacity * 2;

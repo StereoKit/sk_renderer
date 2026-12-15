@@ -104,11 +104,11 @@ extern skr_vert_type_t su_vertex_type;
 // Returns: true on success, false on failure
 typedef bool (*su_file_read_fn)(const char* filename, void** out_data, size_t* out_size, void* user_data);
 
-// Initialize scene utilities (call once at startup, after sk_renderer init)
 // Android activities start without arguments, so there they come from the
 // debug.skr.args property: adb shell setprop debug.skr.args "'-testall -frames 30'"
 void su_platform_args(int* ref_argc, char*** ref_argv);
 
+// Initialize scene utilities (call once at startup, after sk_renderer init)
 // Starts the asset loading thread and initializes standard vertex types
 // file_read_callback: Optional custom file loader (NULL uses default fopen/fread)
 // user_data: User data passed to file_read_callback

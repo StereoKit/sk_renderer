@@ -34,8 +34,17 @@ static inline bool _skr_shader_binds_fit(const sksc_shader_meta_t* meta) {
 	for (uint32_t i = 0; i < meta->resource_count; i++) { if (_skr_register_is_buffer((skr_register_)meta->resources[i].bind.register_type)) buffers++; else images++; }
 	if (buffers <= _SKR_SHADER_MAX_BUFFERS && images <= _SKR_SHADER_MAX_IMAGES) return true;
 
-	skr_log(skr_log_critical, "Shader '%s' binds %u buffers and %u textures, the limit is %d of each",
-		meta->name, buffers, images, _SKR_SHADER_MAX_BUFFERS);
+	skr_log(skr_log_critical, "Shader '%s' binds %u buffers and %u textures, the limits are %d and %d",
+		meta->name, buffers, images, _SKR_SHADER_MAX_BUFFERS, _SKR_SHADER_MAX_IMAGES);
+	return false;
+}
+
+// Out-of-range indirect args fault the GPU rather than fail a call, so they're checked at add
+static inline bool _skr_indirect_args_fit(uint32_t buffer_size, skr_buffer_type_ type, uint32_t offset, uint32_t draw_count, bool indexed) {
+	uint64_t stride = indexed ? sizeof(skr_draw_indexed_args_t) : sizeof(skr_draw_args_t);
+	if ((type & skr_buffer_type_storage) && offset % 4 == 0 && offset + stride * draw_count <= buffer_size) return true;
+
+	skr_log(skr_log_critical, "skr_render_list_add_indirect: args need a storage buffer holding %u draws past a 4-byte aligned offset", draw_count);
 	return false;
 }
 

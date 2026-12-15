@@ -532,7 +532,8 @@ const char* _skr_material_bind_name(const sksc_shader_meta_t* meta, int32_t bind
 }
 
 int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind_ct, skr_stage_ stage_mask, bool split, const int32_t* ignore_slots, int32_t ignore_ct, _skr_desc_writes_t* ref_writes) {
-	_skr_globals_snap_t globals = _skr_globals_snap();
+	_skr_globals_snap_t globals  = _skr_globals_snap();
+	bool                graphics = (stage_mask & (skr_stage_vertex | skr_stage_pixel)) != 0;
 	for (uint32_t i = 0; i < bind_ct; i++) {
 		int32_t       slot          = binds[i].bind.slot;
 		skr_register_ register_type = binds[i].bind.register_type;
@@ -561,6 +562,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			uint32_t range  = own ? binds[i].buffer_range  : 0;
 
 			_skr_write_buffer(ref_writes, (uint32_t)slot, false, buffer->buffer, buffer->uid, offset, range > 0 ? range : buffer->size);
+			if (graphics && (buffer->type & skr_buffer_type_storage)) ref_writes->draw_reads = true;
 		} break;
 		case skr_register_read_buffer: { // StructuredBuffer, (t in HLSL)
 			const skr_buffer_t* buffer = _skr_bind_buffer(globals, &binds[i]);
@@ -570,6 +572,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			uint32_t range  = own ? binds[i].buffer_range  : 0;
 
 			_skr_write_buffer(ref_writes, (uint32_t)slot, true, buffer->buffer, buffer->uid, offset, range > 0 ? range : buffer->size);
+			if (graphics) ref_writes->draw_reads = true; // storage buffers are all compute-writable
 		} break;
 		case skr_register_texture: { // Textures (Texture2D, etc.) (t in HLSL)
 			const skr_tex_t* tex = _skr_bind_tex(globals, &binds[i]);
@@ -594,6 +597,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 				uid      = view_tex->bind_uid | (1ull << 63);
 			}
 			_skr_write_image(ref_writes, (uint32_t)slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampler, view, uid, view_tex->rest_layout);
+			if (graphics && (tex->flags & skr_tex_flags_compute)) ref_writes->draw_reads = true;
 		} break;
 		case skr_register_readwrite: { // RWStructuredBuffer (u in HLSL)
 			const skr_buffer_t* buffer = _skr_bind_buffer(globals, &binds[i]);
@@ -603,6 +607,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			uint32_t range  = own ? binds[i].buffer_range  : 0;
 
 			_skr_write_buffer(ref_writes, (uint32_t)slot, true, buffer->buffer, buffer->uid, offset, range > 0 ? range : buffer->size);
+			if (graphics) ref_writes->draw_reads = true; // storage buffers are all compute-writable
 			if (stage_mask & (skr_stage_vertex | skr_stage_pixel)) _skr_cmd_note_writes(_skr_write_graphics);
 		} break;
 		case skr_register_readwrite_tex: { // Storage images (RWTexture2D, etc.)
@@ -613,6 +618,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			// same value the spec mandates for STORAGE_IMAGE, but routes through the
 			// single canonical-layout helper for consistency with the sampled path.
 			_skr_write_image(ref_writes, (uint32_t)slot, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, tex->sampler, tex->view, tex->bind_uid, _skr_tex_sample_layout(tex));
+			if (graphics) ref_writes->draw_reads = true;
 			if (stage_mask & (skr_stage_vertex | skr_stage_pixel)) _skr_cmd_note_writes(_skr_write_graphics);
 		} break;
 		case skr_register_input_attachment: { // Input attachments (SubpassInput)
@@ -643,5 +649,6 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 		} break;
 		default: break;}
 	}
+	if (ref_writes->draw_reads) _skr_cmd_note_draw_reads();
 	return -1;
 }

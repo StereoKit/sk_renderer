@@ -192,6 +192,7 @@ skr_err_ skr_mesh_set_verts_binding(skr_mesh_t* ref_mesh, uint32_t binding, cons
 	uint32_t stride = (uint32_t)ref_mesh->vert_type->bindings[binding].arrayStride;
 	uint32_t size   = stride * vert_count;
 
+	// Usage flags here ignore static vs dynamic, so this promotes in place where Vulkan replaces the buffer
 	if (owned && size <= buffer->size) {
 		buffer->use = skr_use_dynamic;
 		skr_buffer_set(buffer, vert_data, size);
@@ -220,6 +221,7 @@ skr_err_ skr_mesh_set_inds(skr_mesh_t* ref_mesh, skr_index_fmt_ ind_format, cons
 	uint32_t stride = ref_mesh->ind_format == skr_index_fmt_u16 ? 2 : 4;
 	uint32_t size   = stride * ind_count;
 
+	// Promotes in place, as skr_mesh_set_verts_binding does
 	if (ref_mesh->index_buffer.buffer != NULL && size <= ref_mesh->index_buffer.size) {
 		ref_mesh->index_buffer.use = skr_use_dynamic;
 		skr_buffer_set(&ref_mesh->index_buffer, ind_data, size);

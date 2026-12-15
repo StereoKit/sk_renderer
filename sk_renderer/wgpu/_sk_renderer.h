@@ -190,9 +190,10 @@ void _skr_transient_tick (void); // advance the transient pool's frame clock + e
 const WGPUPassTimestampWrites* _skr_timer_pass_writes(WGPUPassTimestampWrites* ts); // fill ts with a per-pass timestamp pair; NULL = timing off
 
 // Encode one fullscreen-triangle pass into `encoder`: single color target,
-// optional viewport+scissor bounds, GPU timer pair when timing is on
+// optional viewport+scissor bounds, GPU timer pair when timing is on, and
+// zeros for system data when system_size is 0
 // (skr_renderer.c; used by blits, lowered postfx stages, and mipgen)
-void _skr_fullscreen_pass(WGPUCommandEncoder encoder, WGPUTextureView target, WGPULoadOp load_op, const skr_recti_t* opt_bounds, WGPURenderPipeline pipeline, uint32_t system_offset, WGPUBindGroup bind_group, const uint32_t* dyn_offsets, uint32_t dyn_count);
+void _skr_fullscreen_pass(WGPUCommandEncoder encoder, WGPUTextureView target, WGPULoadOp load_op, const skr_recti_t* opt_bounds, WGPURenderPipeline pipeline, uint32_t system_offset, uint32_t system_size, WGPUBindGroup bind_group, const uint32_t* dyn_offsets, uint32_t dyn_count);
 void _skr_bind_pool_drain   (void); // reclaim ranges freed last frame; call at frame begin
 void _skr_material_sys_init (void); // bind-pool writer mutex + default textures; call from skr_init
 void _skr_mem_track(skr_mem_category_ category, int64_t bytes); // WebGPU hides real memory, so skr_mem_get_stats reports this tally
@@ -207,7 +208,7 @@ void _skr_command_sys_shutdown (void);
 // Per-draw buffer regions in the frame's bump allocations (skr_renderer.c)
 typedef struct _skr_draw_buffers_t {
 	uint32_t material_offset; uint32_t material_size;
-	uint32_t system_offset;
+	uint32_t system_offset;   uint32_t system_size; // 0 = none, which binds zeros
 } _skr_draw_buffers_t;
 
 // Slots fed from the frame's bump buffers, UINT32_MAX where there's none.
@@ -224,10 +225,10 @@ _skr_bump_slots_t _skr_bump_slots(const sksc_shader_meta_t* meta, uint8_t stage_
 WGPUBindGroup _skr_build_bind_group_meta(const sksc_shader_meta_t* meta, uint8_t stage_mask, bool split, WGPUBindGroupLayout layout, const skr_material_bind_t* binds, uint32_t bind_count);
 
 // Group 0: system and instance data, shared by every shader with a vertex or
-// pixel stage, whose material resources skshaderc moves to group 1 (skr_renderer.c)
+// pixel stage, whose material resources the loader moves to group 1 (skr_renderer.c)
 void                _skr_shared_group_init    (void);
 WGPUBindGroupLayout _skr_shared_layout        (void);
-WGPUBindGroup       _skr_shared_group         (void);
+WGPUBindGroup       _skr_shared_group         (bool has_system, bool has_instance); // missing data reads zeros, as on Vulkan
 static inline bool  _skr_shader_split         (const skr_shader_t* shader) { return shader->vertex_stage.shader != NULL || shader->pixel_stage.shader != NULL; }
 
 // Dynamic offsets for the reserved material/system/instance slots, ordered

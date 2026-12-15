@@ -18,6 +18,7 @@ thread_local int32_t _skr_thread_idx = -1;
 
 static void         _skr_cmd_slot_retire(_skr_cmd_ring_slot_t* ref_slot, bool destroy_fence);
 static skr_future_t _skr_cmd_submit     (_skr_vk_thread_t* ref_pool, const VkSemaphore* opt_waits, uint32_t wait_count, const VkSemaphore* opt_signals, uint32_t signal_count);
+static void         _skr_shared_pools_free(_skr_cmd_ring_slot_t* ref_slot);
 
 ///////////////////////////////////////////////////////////////////////////////
 
@@ -41,8 +42,7 @@ void _skr_cmd_shutdown(void) {
 			_skr_destroy_list_execute(&thread->cmd_ring[c].destroy_list, &thread->desc_cache);
 			_skr_free(thread->cmd_ring[c].destroy_list.items);
 			vkDestroyFence(_skr_vk.device, thread->cmd_ring[c].fence, NULL);
-			for (uint32_t p = 0; p < thread->cmd_ring[c].shared_pool_count; p++)
-				vkDestroyDescriptorPool(_skr_vk.device, thread->cmd_ring[c].shared_pools[p], NULL);
+			_skr_shared_pools_free(&thread->cmd_ring[c]);
 		}
 		_skr_destroy_list_execute(&thread->shared_open, &thread->desc_cache);
 		_skr_free(thread->shared_open.items);
@@ -181,12 +181,8 @@ void skr_thread_shutdown(void) {
 		_skr_free(thread->cmd_ring[c].destroy_list.items);
 	}
 	_skr_desc_cache_destroy(&thread->desc_cache); // after the lists, which free sets into it
-	for (uint32_t c = 0; c < skr_MAX_COMMAND_RING; c++) {
-		for (uint32_t p = 0; p < thread->cmd_ring[c].shared_pool_count; p++)
-			vkDestroyDescriptorPool(_skr_vk.device, thread->cmd_ring[c].shared_pools[p], NULL);
-		thread->cmd_ring[c].shared_pool_count = 0;
-		thread->cmd_ring[c].shared_pool_cur   = 0;
-	}
+	for (uint32_t c = 0; c < skr_MAX_COMMAND_RING; c++)
+		_skr_shared_pools_free(&thread->cmd_ring[c]);
 
 	// Shared destroys may still be bound in the frame, so they stay pending,
 	// and blocks stamped with these fences lose the stamp before the fences go
@@ -288,6 +284,7 @@ void _skr_desc_writes_begin(_skr_desc_writes_t* out_writes, int32_t material_idx
 	out_writes->write_ct  = 0;
 	out_writes->buffer_ct = 0;
 	out_writes->image_ct  = 0;
+	out_writes->draw_reads = false;
 	out_writes->dyn       = (_skr_dyn_offsets_t){0};
 	out_writes->dyn.count = _skr_pipeline_get_dyn_bindings(material_idx, out_writes->dyn.bindings);
 }
@@ -509,7 +506,7 @@ static bool _skr_material_cache_fill(_skr_desc_cache_t* ref_cache, _skr_desc_cac
 		ref_entry->infos    = _skr_malloc(layouts->gfx_count * sizeof(_skr_desc_info_t));
 		ref_entry->info_cap = (uint8_t)layouts->gfx_count;
 	}
-	uint32_t filled = 0;
+	uint64_t filled = 0;
 	ref_entry->param_idx = -1;
 	for (uint32_t w = 0; w < writes->write_ct; w++) {
 		const VkWriteDescriptorSet* write = &writes->writes[w];
@@ -519,15 +516,16 @@ static bool _skr_material_cache_fill(_skr_desc_cache_t* ref_cache, _skr_desc_cac
 		if (write->pBufferInfo) ref_entry->infos[idx].buffer = write->pBufferInfo[0];
 		else                    ref_entry->infos[idx].image  = write->pImageInfo [0];
 		if (write->dstBinding == SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL) ref_entry->param_idx = (int8_t)idx;
-		filled |= 1u << idx;
+		filled |= 1ull << idx;
 	}
-	if (filled != (1u << layouts->gfx_count) - 1) return false;
+	if (filled != (1ull << layouts->gfx_count) - 1) return false;
 
 	ref_entry->note_writes = false;
 	for (uint32_t i = 0; i < bind_ct; i++) {
 		bool rw = binds[i].bind.register_type == skr_register_readwrite || binds[i].bind.register_type == skr_register_readwrite_tex;
 		if (rw && (binds[i].bind.stage_bits & (skr_stage_vertex | skr_stage_pixel))) ref_entry->note_writes = true;
 	}
+	ref_entry->note_reads   = writes->draw_reads;
 	ref_entry->layout       = layouts->layout;
 	ref_entry->gfx_template = layouts->gfx_template;
 	ref_entry->dyn_count    = (uint8_t)writes->dyn.count;
@@ -580,6 +578,7 @@ bool _skr_bind_material(VkCommandBuffer cmd, int32_t material_idx, int32_t bind_
 	}
 
 	if (entry->note_writes) _skr_cmd_note_writes(_skr_write_graphics);
+	if (entry->note_reads)  _skr_cmd_note_draw_reads();
 	if (_skr_vk.has_push_descriptors) {
 		if (entry->param_idx >= 0)
 			entry->infos[entry->param_idx].buffer = (VkDescriptorBufferInfo){ params.buffer, params.offset, params_size };
@@ -715,7 +714,17 @@ static VkDescriptorPool _skr_shared_pool_create(uint32_t sets) {
 	return pool;
 }
 
-#define _SKR_SHARED_DUMMY_SIZE 256
+// The slot's set-0 pools, at thread or renderer shutdown once nothing reads them
+static void _skr_shared_pools_free(_skr_cmd_ring_slot_t* ref_slot) {
+	for (uint32_t p = 0; p < ref_slot->shared_pool_count; p++)
+		vkDestroyDescriptorPool(_skr_vk.device, ref_slot->shared_pools[p], NULL);
+	_skr_free(ref_slot->shared_pools);
+	ref_slot->shared_pools      = NULL;
+	ref_slot->shared_pool_count = 0;
+	ref_slot->shared_pool_cur   = 0;
+}
+
+#define _SKR_SHARED_DUMMY_SIZE 16384 // maxUniformBufferRange's guaranteed minimum, so any b1 a shader declares reads zeros
 
 void _skr_shared_set_init(void) {
 	VkDescriptorSetLayoutBinding bindings[2] = {
@@ -737,8 +746,7 @@ void _skr_shared_set_init(void) {
 	}, NULL, &_skr_vk.shared_pipeline_layout);
 	_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, (uint64_t)_skr_vk.shared_set_layout, "shared_set_layout");
 
-	uint8_t zeros[_SKR_SHARED_DUMMY_SIZE] = {0};
-	skr_buffer_create(zeros, 1, sizeof(zeros), (skr_buffer_type_)(skr_buffer_type_constant | skr_buffer_type_storage), skr_use_static, &_skr_vk.shared_dummy);
+	skr_buffer_create(NULL, 1, _SKR_SHARED_DUMMY_SIZE, (skr_buffer_type_)(skr_buffer_type_constant | skr_buffer_type_storage), skr_use_static, &_skr_vk.shared_dummy);
 	skr_buffer_set_name(&_skr_vk.shared_dummy, "shared_dummy");
 
 	_skr_vk.shared_dummy_pool = _skr_shared_pool_create(1);
@@ -770,11 +778,15 @@ VkDescriptorSet _skr_cmd_shared_set(skr_bump_result_t system, uint32_t system_si
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	while (set == VK_NULL_HANDLE) {
 		if (slot->shared_pool_cur == slot->shared_pool_count) {
-			if (slot->shared_pool_count == _SKR_SHARED_POOL_MAX) {
-				skr_log(skr_log_critical, "Out of shared descriptor sets this frame, drawing with empty system and instance data");
+			VkDescriptorPool  pool  = _skr_shared_pool_create(_SKR_SHARED_POOL_SETS);
+			VkDescriptorPool* pools = pool != VK_NULL_HANDLE ? _skr_realloc(slot->shared_pools, (slot->shared_pool_count + 1) * sizeof(VkDescriptorPool)) : NULL;
+			if (pools == NULL) {
+				if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(_skr_vk.device, pool, NULL);
+				skr_log(skr_log_critical, "Out of memory for a descriptor pool, drawing with empty system and instance data");
 				return _skr_vk.shared_dummy_set;
 			}
-			slot->shared_pools[slot->shared_pool_count++] = _skr_shared_pool_create(_SKR_SHARED_POOL_SETS);
+			slot->shared_pools = pools;
+			slot->shared_pools[slot->shared_pool_count++] = pool;
 		}
 		VkResult vr = vkAllocateDescriptorSets(_skr_vk.device, &(VkDescriptorSetAllocateInfo){
 			.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -793,6 +805,7 @@ VkDescriptorSet _skr_cmd_shared_set(skr_bump_result_t system, uint32_t system_si
 	return set;
 }
 
+// Set 0 stays bound across material layouts only while no pipeline layout has push constant ranges
 void _skr_cmd_bind_shared_set(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkDescriptorSet set) {
 	vkCmdBindDescriptorSets(cmd, bind_point, _skr_vk.shared_pipeline_layout, SKSC_SET_SHARED, 1, &set, 0, NULL);
 }
@@ -804,25 +817,29 @@ void _skr_cmd_note_writes(uint32_t writes) {
 	thread->pending_host    |= writes;
 }
 
-// One memory barrier from every pending writer stage to the consumer about to
-// run. Writes stay pending for the consumers dst_stage doesn't cover.
-static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+void _skr_cmd_note_draw_reads(void) {
+	_skr_cmd_get_thread()->draw_reads = true;
+}
+
+// One barrier from every pending writer stage, and from read_stages, to the
+// consumer about to run. Writes stay pending for the consumers dst_stage doesn't cover.
+static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access, VkPipelineStageFlags read_stages) {
 	const VkPipelineStageFlags draw_stages    = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	const VkPipelineStageFlags compute_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	bool     to_draw    = (dst_stage & draw_stages)                != 0;
 	bool     to_compute = (dst_stage & compute_stages)             != 0;
 	bool     to_host    = (dst_stage & VK_PIPELINE_STAGE_HOST_BIT) != 0;
 	uint32_t writes     = (to_draw ? thread->pending_draw : 0) | (to_compute ? thread->pending_compute : 0) | (to_host ? thread->pending_host : 0);
-	if (writes == 0) return;
+	if (writes == 0 && read_stages == 0) return;
 
-	VkPipelineStageFlags src_stage = 0;
+	VkPipelineStageFlags src_stage = read_stages;
 	if (writes & _skr_write_compute)  src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	if (writes & _skr_write_graphics) src_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 	if (to_draw)    thread->pending_draw    = 0;
 	if (to_compute) thread->pending_compute = 0;
 	if (to_host)    thread->pending_host    = 0;
 
-	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &(VkMemoryBarrier){
+	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, writes != 0 ? 1 : 0, &(VkMemoryBarrier){
 		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
 		.dstAccessMask = dst_access,
@@ -830,16 +847,22 @@ static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer 
 }
 
 void _skr_cmd_flush_writes(VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	_skr_flush_pending_writes(_skr_cmd_get_thread(), cmd, dst_stage, dst_access);
+	_skr_flush_pending_writes(_skr_cmd_get_thread(), cmd, dst_stage, dst_access, 0);
 }
 
 // Ends and submits the recording slot. Callers own ref_count and keep it
 // above zero until this returns, see _skr_cmd_release.
 static skr_future_t _skr_cmd_submit(_skr_vk_thread_t* ref_pool, const VkSemaphore* opt_waits, uint32_t wait_count, const VkSemaphore* opt_signals, uint32_t signal_count) {
 	_skr_cmd_ring_slot_t* slot = &ref_pool->cmd_ring[ref_pool->cur];
-	// The next submission, or a host read after the fence, sees every write recorded here
-	_skr_flush_pending_writes(ref_pool, slot->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+	// Later submissions and host reads see every write recorded here, and later
+	// dispatches wait for draws that read what they may overwrite
+	bool                 writes = (ref_pool->pending_draw | ref_pool->pending_compute | ref_pool->pending_host) != 0;
+	VkPipelineStageFlags reads  = ref_pool->draw_reads ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0;
+	ref_pool->draw_reads = false;
+	_skr_flush_pending_writes(ref_pool, slot->cmd,
+		writes ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT                           : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		writes ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT : 0,
+		reads);
 	vkEndCommandBuffer(slot->cmd);
 
 	assert(wait_count   <= SKR_MAX_SURFACES     && "Wait count exceeds maximum surfaces");

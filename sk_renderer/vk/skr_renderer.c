@@ -25,12 +25,6 @@
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////
-// Constants
-///////////////////////////////////////////////////////////////////////////////
-
-// Query pool has 2 queries per frame (start/end timestamps)
-
-///////////////////////////////////////////////////////////////////////////////
 // Helpers
 ///////////////////////////////////////////////////////////////////////////////
 
@@ -95,13 +89,13 @@ static uint64_t _skr_gpu_ticks_to_host_ns(uint64_t ticks) {
 	return (uint64_t)((int64_t)_skr_vk.calib_host_ns + (int64_t)delta_ns);
 }
 
-// Attachments in render pass order: color, resolve (MSAA only), depth
+// Attachments in render pass order: color, resolve (MSAA only, caller filters), depth
 static VkFramebuffer _skr_pass_framebuffer(VkRenderPass render_pass, skr_tex_t* opt_color, skr_tex_t* opt_depth, skr_tex_t* opt_resolve) {
 	const skr_tex_t* texs[3];
 	uint32_t         count = 0;
-	if (opt_color)                                                       texs[count++] = opt_color;
-	if (opt_resolve && opt_color && opt_color->samples > VK_SAMPLE_COUNT_1_BIT) texs[count++] = opt_resolve;
-	if (opt_depth)                                                       texs[count++] = opt_depth;
+	if (opt_color)   texs[count++] = opt_color;
+	if (opt_resolve) texs[count++] = opt_resolve;
+	if (opt_depth)   texs[count++] = opt_depth;
 	const skr_tex_t* sized = opt_color ? opt_color : opt_depth;
 	return _skr_framebuffer_get(render_pass, texs, count, (uint32_t)sized->size.x, (uint32_t)sized->size.y);
 }
@@ -157,7 +151,7 @@ void skr_gpu_scope_begin(const char* name) {
 	// A scope that can't be timed still opens, so its end stays matched
 	int32_t   recorded = -1;
 	uint32_t* count    = &_skr_vk.scope_count[_skr_vk.flight_idx];
-	if      (_skr_vk.current_color_texture != NULL)    _skr_scope_warn("began inside a render pass, ignored");
+	if      (_skr_vk.in_pass)                          _skr_scope_warn("began inside a render pass, ignored");
 	else if (*count >= _SKR_GPU_SCOPES)                _skr_scope_warn("more than 32 scopes this frame, ignored");
 	else if (_skr_vk.has_timestamps) {
 		recorded = (int32_t)*count;
@@ -178,7 +172,7 @@ void skr_gpu_scope_end(void) {
 	if (_skr_vk.scope_open_count == 0) { _skr_scope_warn("end without a begin"); return; }
 	int32_t recorded = _skr_vk.scope_open[--_skr_vk.scope_open_count];
 	if (recorded < 0) return;
-	if (_skr_vk.current_color_texture != NULL) {
+	if (_skr_vk.in_pass) {
 		_skr_vk.scope_late[_skr_vk.scope_late_count++] = recorded;
 		_skr_scope_warn("ended inside a render pass, so it runs to the frame's end");
 		return;
@@ -411,6 +405,7 @@ static VkRect2D _skr_render_area(skr_recti_t scissor, uint32_t width, uint32_t h
 static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask, skr_recti_t area_scissor) {
 	// Require at least one attachment (color or depth)
 	if (!color && !depth) return;
+	skr_tex_t* resolve = (opt_resolve && color && color->samples > VK_SAMPLE_COUNT_1_BIT) ? opt_resolve : NULL;
 
 	// Validate multiview view count against device limits
 	if (view_mask) {
@@ -436,7 +431,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 	skr_pipeline_renderpass_key_t rp_key = {
 		.color_format    = color                                           ? skr_tex_fmt_to_native(color->format)         : VK_FORMAT_UNDEFINED,
 		.depth_format    = depth                                           ? skr_tex_fmt_to_native(depth->format)         : VK_FORMAT_UNDEFINED,
-		.resolve_format  = (opt_resolve && color && color->samples > VK_SAMPLE_COUNT_1_BIT) ? skr_tex_fmt_to_native(opt_resolve->format) : VK_FORMAT_UNDEFINED,
+		.resolve_format  = resolve                                         ? skr_tex_fmt_to_native(resolve->format)       : VK_FORMAT_UNDEFINED,
 		.samples         = color ? color->samples : (depth ? depth->samples : VK_SAMPLE_COUNT_1_BIT),
 		.depth_store_op  = (depth && (depth->flags & skr_tex_flags_readable)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
 		.color_load_op   = _skr_color_load_op(clear),
@@ -444,7 +439,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 		.view_mask        = view_mask,
 		.correlation_mask = correlation_mask,
 		.final_color_layout   = color ? color->rest_layout : 0,
-		.final_resolve_layout = (opt_resolve && color && color->samples > VK_SAMPLE_COUNT_1_BIT) ? opt_resolve->rest_layout : 0,
+		.final_resolve_layout = resolve ? resolve->rest_layout : 0,
 		.final_depth_layout   = depth ? depth->rest_layout : 0,
 	};
 	_skr_vk.current_renderpass_idx = _skr_pipeline_register_renderpass_unlocked(&rp_key);
@@ -453,7 +448,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 	VkRenderPass render_pass = _skr_pipeline_get_renderpass(_skr_vk.current_renderpass_idx);
 	if (render_pass == VK_NULL_HANDLE) { _skr_pipeline_unlock(); return; }
 
-	VkFramebuffer framebuffer = _skr_pass_framebuffer(render_pass, color, depth, opt_resolve);
+	VkFramebuffer framebuffer = _skr_pass_framebuffer(render_pass, color, depth, resolve);
 
 	if (framebuffer == VK_NULL_HANDLE) { _skr_pipeline_unlock(); return; }
 
@@ -472,7 +467,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 		}
 		clear_value_count++; // Color attachment needs an entry
 
-		if (opt_resolve && rp_key.samples > VK_SAMPLE_COUNT_1_BIT) {
+		if (resolve) {
 			// Resolve has loadOp = DONT_CARE, but still needs an entry
 			clear_value_count++;
 		}
@@ -500,14 +495,11 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 	}, VK_SUBPASS_CONTENTS_INLINE);
 
 	// The pass leaves every attachment at rest
-	if (color)       color      ->needs_init = false;
-	if (opt_resolve) opt_resolve->needs_init = false;
-	if (depth)       depth      ->needs_init = false;
+	if (color)   color  ->needs_init = false;
+	if (resolve) resolve->needs_init = false;
+	if (depth)   depth  ->needs_init = false;
 
-	// Store current textures for end_pass layout transitions
-	_skr_vk.current_color_texture   = color;
-	_skr_vk.current_depth_texture   = depth;
-	_skr_vk.current_resolve_texture = (opt_resolve && rp_key.samples > VK_SAMPLE_COUNT_1_BIT) ? opt_resolve : NULL;
+	_skr_vk.in_pass = true;
 
 	_skr_cmd_release(cmd);
 }
@@ -520,9 +512,7 @@ void skr_renderer_end_pass(void) {
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 	vkCmdEndRenderPass(cmd);
 
-	_skr_vk.current_color_texture   = NULL;
-	_skr_vk.current_depth_texture   = NULL;
-	_skr_vk.current_resolve_texture = NULL;
+	_skr_vk.in_pass = false;
 	_skr_cmd_release(cmd);
 
 	// Unlock pipeline cache (locked in skr_renderer_begin_pass)
@@ -897,6 +887,7 @@ void skr_renderer_draw(skr_render_list_t* list, const void* system_data, uint32_
 		}
 
 		if (item->flags & skr_item_flag_indirect) {
+			_skr_cmd_note_draw_reads(); // args live in a storage buffer, which a dispatch may rewrite
 			const skr_render_indirect_t* indirect = &list->indirect[item->vert_count];
 			bool     indexed = item->index_buffer != VK_NULL_HANDLE;
 			uint32_t stride  = indexed ? sizeof(skr_draw_indexed_args_t) : sizeof(skr_draw_args_t);
@@ -1046,11 +1037,11 @@ static void _skr_bind_pass_input(const sksc_shader_meta_t* meta, skr_material_bi
 	}
 }
 
-// Build descriptor writes for a material's parameter buffer, system buffer,
-// and resource bindings. Used by resolve and postfx subpasses. Returns -1 on
-// success, or the failing bind index. Inputs go into a copy of the binds, so
-// the caller's material never keeps a pooled transient.
-static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material_t* mat, const void* system_data, uint32_t system_data_size, bool bind_color, skr_tex_t* opt_color, bool bind_depth, skr_tex_t* opt_depth, _skr_desc_writes_t* out_writes) {
+// Build descriptor writes for a material's parameter buffer and resource
+// bindings, and the set 0 holding its system buffer. Used by resolve and postfx
+// subpasses. Returns -1 on success, or the failing bind index. Inputs go into a
+// copy of the binds, so the caller's material never keeps a pooled transient.
+static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material_t* mat, const void* system_data, uint32_t system_data_size, bool bind_color, skr_tex_t* opt_color, bool bind_depth, skr_tex_t* opt_depth, _skr_desc_writes_t* out_writes, VkDescriptorSet* out_shared) {
 	skr_material_bind_t binds[_SKR_DESC_WRITES_MAX];
 	memcpy(binds, _skr_bind_pool_get(mat->bind_start), mat->bind_count * sizeof(skr_material_bind_t));
 	const sksc_shader_meta_t* meta = &mat->key.shader->meta;
@@ -1069,10 +1060,9 @@ static int32_t _skr_build_material_descriptors(_skr_cmd_ctx_t* ctx, skr_material
 	skr_bump_result_t system_bump = {0};
 	if (mat->has_system_buffer && system_data && system_data_size > 0)
 		system_bump = _skr_bump_ring_write(ctx->const_ring, system_data, system_data_size);
-	VkDescriptorSet shared = system_bump.buffer
+	*out_shared = system_bump.buffer
 		? _skr_cmd_shared_set(system_bump, system_data_size, (skr_bump_result_t){0}, 0)
 		: _skr_vk.shared_dummy_set;
-	_skr_cmd_bind_shared_set(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shared);
 
 	const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
 	return _skr_material_add_writes(binds, mat->bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, out_writes);
@@ -1385,7 +1375,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 
 		// The pass leaves every caller-owned attachment at rest
 		if (color)        color       ->needs_init = false;
-		if (resolve)      resolve     ->needs_init = false;
+		if (use_msaa)     resolve     ->needs_init = false;
 		if (depth)        depth       ->needs_init = false;
 		if (final_output) final_output->needs_init = false;
 
@@ -1434,11 +1424,12 @@ void skr_pass_submit(skr_pass_t* pass) {
 				resolve_skip = true;
 			}
 
-			_skr_desc_writes_t desc = {0};
+			_skr_desc_writes_t desc   = {0};
+			VkDescriptorSet    shared = VK_NULL_HANDLE;
 			if (!resolve_skip) {
 				int32_t fail_idx = _skr_build_material_descriptors(&ctx, resolve_mat, pass->draws[0].system_data, pass->draws[0].system_data_size,
 					res_in->input_color && color, color,
-					res_in->input_depth,          depth_resolve_tex ? depth_resolve_tex : depth, &desc);
+					res_in->input_depth,          depth_resolve_tex ? depth_resolve_tex : depth, &desc, &shared);
 				if (fail_idx >= 0) {
 					skr_log(skr_log_critical, "Resolve subpass missing binding '%s'. Skipping the resolve, its output is undefined", _skr_material_bind_name(&resolve_mat->key.shader->meta, fail_idx));
 					resolve_skip = true;
@@ -1453,6 +1444,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 				vkCmdSetViewport (ctx.cmd, 0, 1, &(VkViewport){fx_viewport.x, fx_viewport.y + fx_viewport.h, fx_viewport.w, -fx_viewport.h, 0.0f, 1.0f});
 				vkCmdSetScissor  (ctx.cmd, 0, 1, &(VkRect2D  ){{fx_scissor.x, fx_scissor.y}, {(uint32_t)fx_scissor.w, (uint32_t)fx_scissor.h}});
 
+				_skr_cmd_bind_shared_set(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shared);
 				bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, resolve_mat->bind_start,
 				                      _skr_pipeline_get_layout           (resolve_mat->pipeline_material_idx),
 				                      _skr_pipeline_get_descriptor_layout(resolve_mat->pipeline_material_idx), &desc);
@@ -1486,9 +1478,10 @@ void skr_pass_submit(skr_pass_t* pass) {
 			}
 
 			_skr_desc_writes_t desc;
+			VkDescriptorSet    shared;
 			int32_t fail_idx = _skr_build_material_descriptors(&ctx, postfx_mat, pass->draws[0].system_data, pass->draws[0].system_data_size,
 				(fx_in->tile_color || fx_in->input_color) && prev_color, prev_color,
-				fx_in->input_depth,                                      depth_resolve_tex ? depth_resolve_tex : depth, &desc);
+				fx_in->input_depth,                                      depth_resolve_tex ? depth_resolve_tex : depth, &desc, &shared);
 			if (fail_idx >= 0) {
 				skr_log(skr_log_critical, "PostFX %u missing binding '%s'", p, _skr_material_bind_name(&postfx_mat->key.shader->meta, fail_idx));
 				continue;
@@ -1503,6 +1496,7 @@ void skr_pass_submit(skr_pass_t* pass) {
 				vkCmdSetViewport (ctx.cmd, 0, 1, &(VkViewport){fx_viewport.x, fx_viewport.y + fx_viewport.h, fx_viewport.w, -fx_viewport.h, 0.0f, 1.0f});
 				vkCmdSetScissor  (ctx.cmd, 0, 1, &(VkRect2D  ){{fx_scissor.x, fx_scissor.y}, {(uint32_t)fx_scissor.w, (uint32_t)fx_scissor.h}});
 
+				_skr_cmd_bind_shared_set(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shared);
 				bool bound = _skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, postfx_mat->bind_start,
 				                      _skr_pipeline_get_layout           (postfx_mat->pipeline_material_idx),
 				                      _skr_pipeline_get_descriptor_layout(postfx_mat->pipeline_material_idx), &desc);
@@ -1523,8 +1517,6 @@ void skr_pass_submit(skr_pass_t* pass) {
 		_skr_transient_release(scene_transient);
 	}
 
-	_skr_vk.current_color_texture = NULL;
-	_skr_vk.current_depth_texture = NULL;
 	_skr_cmd_release(ctx.cmd);
 	_skr_pipeline_unlock();
 	return;
