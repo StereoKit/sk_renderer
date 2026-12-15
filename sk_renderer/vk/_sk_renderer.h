@@ -91,7 +91,7 @@ _Static_assert(sizeof(skr_pipeline_renderpass_key_t) == 60, "renderpass key must
 
 // Every stage a resource may be read from after an upload, copy or transition.
 // A dst mask only reaches logically later stages, so FRAGMENT alone misses VS.
-#define _SKR_SHADER_STAGES (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+#define _SKR_SHADER_STAGES (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
 
 #define SKR_VK_CHECK_RET(vkResult, fnName, returnVal) { VkResult __vr = (vkResult); if (__vr != VK_SUCCESS) { skr_log(skr_log_critical, "%s: 0x%X", fnName, (uint32_t)__vr); return returnVal; } }
 #define SKR_VK_CHECK_NRET(vkResult, fnName) { VkResult __vr = (vkResult); if (__vr != VK_SUCCESS) { skr_log(skr_log_critical, "%s: 0x%X", fnName, (uint32_t)__vr); } }
@@ -180,10 +180,16 @@ typedef struct {
 	uint64_t               uids        [_SKR_DESC_WRITES_MAX]; // what each write points at, for the set cache
 	VkDescriptorBufferInfo buffer_infos[_SKR_SHADER_MAX_BUFFERS];
 	VkDescriptorImageInfo  image_infos [_SKR_SHADER_MAX_IMAGES];
+	VkImage                images      [_SKR_SHADER_MAX_IMAGES]; // parallel to image_infos, for compute hazard tracking
 	uint32_t               write_ct;
 	uint32_t               buffer_ct;
 	uint32_t               image_ct;
-	bool                   draw_reads; // a draw reads memory a dispatch may write, see _skr_cmd_note_draw_reads
+	uint16_t               write_buf_mask; // buffer_infos bits bound as readwrite
+	uint16_t               read_buf_mask;  // buffer_infos bits read by shader (storage or compute-written uniform)
+	uint16_t               write_img_mask; // images bits bound as readwrite
+	uint16_t               read_img_mask;  // images bits read by shader
+	uint8_t                write_usage;    // _skr_write_usage_ bits of bound RW resources
+	bool                   draw_reads;     // a draw reads memory a dispatch may write, see _skr_cmd_note_draw_reads
 	_skr_dyn_offsets_t     dyn;
 } _skr_desc_writes_t;
 
@@ -275,7 +281,7 @@ typedef struct {
 	uint8_t                    info_cap;
 	int8_t                     param_idx;    // infos entry of the material params, -1 = none
 	uint8_t                    dyn_count;
-	bool                       note_writes;  // binds storage that graphics stages write
+	uint8_t                    write_usage;  // _skr_write_usage_ bits when graphics stages bind RW storage
 	bool                       note_reads;   // binds memory a dispatch may write
 	uint8_t                    pool;         // index into _skr_desc_cache_t.pools
 } _skr_desc_cache_entry_t;
@@ -289,6 +295,9 @@ typedef struct {
 	uint32_t                 pool_capacity;
 } _skr_desc_cache_t;
 
+#define _SKR_TRACK_BUFS 24
+#define _SKR_TRACK_IMGS 16
+
 typedef struct {
 	VkCommandPool          cmd_pool;
 	_skr_cmd_ring_slot_t   cmd_ring[skr_MAX_COMMAND_RING];
@@ -299,10 +308,23 @@ typedef struct {
 	uint32_t               cur;             // Slot recording now (ref_count > 0) or last submitted
 	uint32_t               thread_idx;
 	_skr_atomic(int32_t)   ref_count;       // Open-buffer depth; other threads read it at submit
-	uint32_t               pending_draw;    // _skr_write_ bits recorded here but not yet visible to draws
-	uint32_t               pending_compute; // the same, for dispatches
-	uint32_t               pending_host;    // the same, for host reads after submit
-	bool                   draw_reads;      // draws here read memory a dispatch may write, ordered at submit
+	uint32_t               pending_draw;            // _skr_write_ bits recorded here but not yet visible to draws
+	uint32_t               pending_compute;         // the same, for dispatches
+	uint32_t               pending_indirect;        // the same, for indirect draw/dispatch args
+	uint32_t               pending_host;            // the same, for host reads after submit
+	uint8_t                pending_draw_usage;      // _skr_write_usage_ bits still unflushed to draws
+	uint8_t                pending_compute_usage;   // _skr_write_usage_ bits still unflushed to compute
+	bool                   draw_reads;              // draws here read memory a dispatch may write
+	VkBuffer               dirty_bufs[_SKR_TRACK_BUFS];
+	VkImage                dirty_imgs[_SKR_TRACK_IMGS];
+	VkBuffer               read_bufs [_SKR_TRACK_BUFS];
+	VkImage                read_imgs [_SKR_TRACK_IMGS];
+	uint8_t                dirty_buf_ct;
+	uint8_t                dirty_img_ct;
+	uint8_t                read_buf_ct;
+	uint8_t                read_img_ct;
+	bool                   dirty_all;
+	bool                   read_all;
 	bool                   alive;
 } _skr_vk_thread_t;
 
@@ -357,6 +379,13 @@ typedef struct {
 	bool                     has_custom_resolve;          // VK_QCOM_render_pass_shader_resolve
 	bool                     has_create_renderpass2;      // VK_KHR_create_renderpass2
 	bool                     has_depth_stencil_resolve;   // VK_KHR_depth_stencil_resolve (implies create_renderpass2)
+	bool                              has_sync2;                   // VK_KHR_synchronization2
+	PFN_vkCmdPipelineBarrier2         cmd_pipeline_barrier2;       // NULL without has_sync2
+	bool                              has_timeline_semaphore;      // VK_KHR_timeline_semaphore
+	PFN_vkGetSemaphoreCounterValueKHR get_semaphore_counter_value; // NULL without has_timeline_semaphore
+	PFN_vkWaitSemaphoresKHR           wait_semaphores;             // NULL without has_timeline_semaphore
+	VkSemaphore                       queue_timeline;              // Signaled by skr_future_get_queue when available
+	uint64_t                          queue_timeline_val;          // Guarded by graphics_queue_mutex
 	bool                     has_present_fence;           // VK_EXT_swapchain_maintenance1, fences observe present completion
 	bool                     has_present_timing;          // VK_EXT_present_timing, presentTiming feature
 	bool                     has_present_wait2;           // VK_KHR_present_id2 + VK_KHR_present_wait2
@@ -489,9 +518,9 @@ VkFramebuffer         _skr_framebuffer_get                  (VkRenderPass render
 VkSampler             _skr_sampler_create_vk                (VkDevice device, skr_tex_sampler_t settings);
 skr_err_              _skr_tex_create_scratch               (const skr_tex_t* template_src, skr_tex_t* out_tex);
 VkImageLayout         _skr_tex_take_entry                   (skr_tex_t* ref_tex);
-VkAccessFlags         _skr_layout_access_flags              (VkImageLayout layout);
-VkPipelineStageFlags  _skr_tex_src_stage                    (const skr_tex_t* tex, VkImageLayout layout);
-void                  _skr_rest_scope                       (VkImageLayout rest, VkPipelineStageFlags* out_stage, VkAccessFlags* out_access);
+VkAccessFlags2        _skr_layout_src_access                (VkImageLayout layout);
+VkPipelineStageFlags2 _skr_tex_src_stage                    (const skr_tex_t* tex, VkImageLayout layout);
+void                  _skr_rest_scope                       (VkImageLayout rest, VkPipelineStageFlags2* out_stage, VkAccessFlags2* out_access);
 VkImageViewType       _skr_tex_view_type                    (skr_tex_flags_ flags);
 VkResult              _skr_tex_create_view                  (const skr_tex_t* tex, VkImage image, VkImageViewType view_type, VkImageView* out_view);
 skr_err_              _skr_ycbcr_create                     (VkFormat format, const void* opt_pnext, VkSamplerYcbcrModelConversion model, VkSamplerYcbcrRange range, VkComponentMapping components, VkChromaLocation x_chroma_offset, VkChromaLocation y_chroma_offset, VkSamplerYcbcrConversion* out_conversion, VkSampler* out_sampler);
@@ -573,7 +602,7 @@ void                  _skr_staging_park                     (int32_t slot);
 void                  _skr_staging_tick                     (uint32_t frame);
 void                  _skr_staging_shutdown                 (void);
 void                  _skr_destroy_shared_staging_park      (int32_t slot);
-VkBufferMemoryBarrier _skr_readback_host_barrier            (VkBuffer staging, VkDeviceSize size); // dst stage HOST
+VkBufferMemoryBarrier2 _skr_readback_host_barrier           (VkBuffer staging, VkDeviceSize size); // COPY → HOST
 
 // Render list sorting
 void                  _skr_render_list_sort                 (skr_render_list_t* ref_list);
@@ -588,8 +617,9 @@ void                  _skr_append_renderpass_config         (char* ref_str, size
 void                  _skr_log_descriptor_writes            (const VkWriteDescriptorSet* writes, uint32_t write_ct, uint32_t buffer_ct, uint32_t image_ct);
 
 // Images sit at rest_layout between operations; an operation leaves its images there
-void                  _skr_tex_layout_barrier               (VkCommandBuffer cmd, const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
-void                  _skr_tex_from_rest                    (VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
+VkImageMemoryBarrier2 _skr_tex_barrier_info                 (const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
+void                  _skr_tex_layout_barrier               (VkCommandBuffer cmd, const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
+void                  _skr_tex_from_rest                    (VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
 void                  _skr_tex_to_rest                      (VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout old_layout);
 void                  _skr_tex_init                         (VkCommandBuffer cmd, skr_tex_t* ref_tex);
 VkImageLayout         _skr_tex_sample_layout                (const skr_tex_t*     tex); // Canonical layout for sampling a sk_renderer-owned texture (matches descriptor imageLayout)
@@ -613,13 +643,24 @@ typedef enum {
 	_skr_write_compute  = 1 << 0,
 	_skr_write_graphics = 1 << 1, // vertex/fragment storage writes
 } _skr_write_;
-void                  _skr_cmd_note_writes                  (uint32_t writes);
-void                  _skr_cmd_note_draw_reads              (void); // storage buffers, compute textures or indirect args: later submissions' dispatches wait for these draws
-void                  _skr_cmd_flush_writes                 (VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
-#define _SKR_FLUSH_FOR_DRAW_STAGES   (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-#define _SKR_FLUSH_FOR_DRAW_ACCESS   (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
-#define _SKR_FLUSH_FOR_COMPUTE_STAGES (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
-#define _SKR_FLUSH_FOR_COMPUTE_ACCESS (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+
+typedef enum {
+	_skr_write_usage_fs         = 1 << 0, // fragment shader read/write
+	_skr_write_usage_vs         = 1 << 1, // vertex shader read/write
+	_skr_write_usage_vertex     = 1 << 2, // buffer with skr_buffer_type_vertex
+	_skr_write_usage_index      = 1 << 3, // buffer with skr_buffer_type_index
+	_skr_write_usage_uniform    = 1 << 4, // buffer with skr_buffer_type_constant
+	_skr_write_usage_indirect   = 1 << 5, // buffer with skr_buffer_type_storage (may feed indirect args)
+	_skr_write_usage_attachment = 1 << 6, // texture with skr_tex_flags_writeable | skr_tex_flags_compute
+	_skr_write_usage_host       = 1 << 7, // buffer with skr_use_readback | skr_use_export
+} _skr_write_usage_;
+
+void                  _skr_cmd_barrier                      (VkCommandBuffer cmd, const VkDependencyInfo* info);
+void                  _skr_cmd_note_writes                  (uint32_t writes, uint8_t usage);
+void                  _skr_cmd_note_draw_reads              (void); // compute-writable buffers/textures or indirect args: later dispatches wait for these draws
+void                  _skr_cmd_flush_for_draw               (VkCommandBuffer cmd, bool allow_indirect, bool allow_vertex_input, bool allow_vertex_shader, bool allow_color_attachment);
+void                  _skr_cmd_flush_for_compute            (VkCommandBuffer cmd, const _skr_desc_writes_t* writes, VkBuffer opt_indirect);
+void                  _skr_cmd_note_compute_dispatch        (const _skr_desc_writes_t* writes, VkBuffer opt_indirect);
 void                  _skr_frame_segment_split              (VkCommandBuffer cmd, bool opening);
 void                  _skr_shared_set_init                  (void);
 void                  _skr_shared_set_shutdown              (void);

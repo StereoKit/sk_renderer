@@ -335,6 +335,20 @@ static void _skr_register_internal_requests(void) {
 		.feature_count          = 1,
 	});
 
+	// Timeline semaphores let skr_future_get_queue avoid fence pools and
+	// mutex-guarded status checks; devices without it fall back to marker fences.
+	static const VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features = {
+		.sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+		.timelineSemaphore = VK_TRUE,
+	};
+	skr_vk_request(&(skr_vk_request_t){
+		.name                   = "timeline_semaphore",
+		.device_extensions      = (const char*[]){ VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME },
+		.device_extension_count = 1,
+		.features               = (skr_vk_feature_t[]){ { &timeline_features, sizeof(timeline_features) } },
+		.feature_count          = 1,
+	});
+
 	// Present fences make swapchain teardown exact: a present's semaphore
 	// waits and image use are otherwise unobservable, and surface resize must
 	// fall back to a full device idle before destroying the old swapchain.
@@ -1397,9 +1411,10 @@ bool skr_init(skr_settings_t settings) {
 
 	// Video decode is all-or-nothing and also gated on a decode queue family,
 	// which a request can't express, so it stays special-cased.
-	_skr_vk.has_video_decode = false;
-	bool has_synchronization2 = skr_vk_request_enabled("sync2");
-	if (_skr_vk.video_decode_queue_family != UINT32_MAX && has_synchronization2) {
+	_skr_vk.has_video_decode       = false;
+	_skr_vk.has_sync2              = skr_vk_request_enabled("sync2");
+	_skr_vk.has_timeline_semaphore = skr_vk_request_enabled("timeline_semaphore");
+	if (_skr_vk.video_decode_queue_family != UINT32_MAX && _skr_vk.has_sync2) {
 		uint32_t video_found = 0;
 		for (uint32_t v = 0; v < video_device_ext_count; v++) {
 			if (_skr_ext_available(video_device_exts[v], available_device_exts, available_device_ext_count))
@@ -1628,6 +1643,16 @@ bool skr_init(skr_settings_t settings) {
 	if (_skr_vk.device == VK_NULL_HANDLE) return false;
 
 	volkLoadDevice(_skr_vk.device);
+	if (_skr_vk.has_sync2) {
+		_skr_vk.cmd_pipeline_barrier2 = vkCmdPipelineBarrier2 ? vkCmdPipelineBarrier2 : vkCmdPipelineBarrier2KHR;
+		if (!_skr_vk.cmd_pipeline_barrier2) _skr_vk.has_sync2 = false;
+	}
+	if (_skr_vk.has_timeline_semaphore) {
+		_skr_vk.get_semaphore_counter_value = vkGetSemaphoreCounterValue ? vkGetSemaphoreCounterValue : vkGetSemaphoreCounterValueKHR;
+		_skr_vk.wait_semaphores             = vkWaitSemaphores           ? vkWaitSemaphores           : vkWaitSemaphoresKHR;
+		if (!_skr_vk.get_semaphore_counter_value || !_skr_vk.wait_semaphores)
+			_skr_vk.has_timeline_semaphore = false;
+	}
 	_skr_mem_init();
 
 	// Get graphics queue

@@ -267,38 +267,36 @@ static skr_err_ _skr_buffer_create(const void* opt_data, uint32_t size, skr_buff
 	// active one, so creation can nest inside an open context), or in a
 	// later submission on this queue — submissions overlap freely. Either
 	// way the barrier below is what orders them.
-	VkAccessFlags        dst_access = 0;
-	VkPipelineStageFlags dst_stage  = 0;
+	VkAccessFlags2        dst_access = 0;
+	VkPipelineStageFlags2 dst_stage  = 0;
 	if (type & skr_buffer_type_vertex) {
-		dst_access |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-		dst_stage  |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+		dst_access |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+		dst_stage  |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
 	}
 	if (type & skr_buffer_type_index) {
-		dst_access |= VK_ACCESS_INDEX_READ_BIT;
-		dst_stage  |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+		dst_access |= VK_ACCESS_2_INDEX_READ_BIT;
+		dst_stage  |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
 	}
 	if (type & skr_buffer_type_constant) {
-		dst_access |= VK_ACCESS_UNIFORM_READ_BIT;
+		dst_access |= VK_ACCESS_2_UNIFORM_READ_BIT;
 		dst_stage  |= _SKR_SHADER_STAGES;
 	}
 	if (type & skr_buffer_type_storage) {
-		// SHADER_WRITE covers the WAW against a compute pass that writes the
-		// buffer on its first dispatch. Storage buffers also double as
-		// indirect args (skr_compute_execute_indirect), so cover that read.
-		dst_access |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-		dst_stage  |= _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+		// SHADER_STORAGE_WRITE covers WAW against a compute pass that writes the
+		// buffer on its first dispatch. Storage buffers also double as indirect args.
+		dst_access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+		dst_stage  |= _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
 	}
 	if (dst_stage == 0) {
-		// A skr_buffer_type_ with no mapping above. Fail loud in debug, and
-		// stay conservative in release — dropping the barrier here would
-		// surface as intermittent corruption, not a clean failure.
 		assert(false && "skr_buffer_type_ has no barrier mapping, add one above");
-		dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-		dst_stage  = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+		dst_stage  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 	}
-	VkBufferMemoryBarrier buffer_barrier = {
-		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-		.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
+	VkBufferMemoryBarrier2 buffer_barrier = {
+		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+		.srcStageMask        = opt_data ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_CLEAR_BIT,
+		.srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		.dstStageMask        = dst_stage,
 		.dstAccessMask       = dst_access,
 		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -306,7 +304,11 @@ static skr_err_ _skr_buffer_create(const void* opt_data, uint32_t size, skr_buff
 		.offset              = 0,
 		.size                = out_buffer->size,
 	};
-	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage, 0, 0, NULL, 1, &buffer_barrier, 0, NULL);
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+		.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.bufferMemoryBarrierCount = 1,
+		.pBufferMemoryBarriers    = &buffer_barrier,
+	});
 
 	if (opt_data) _skr_staging_retire(staging);
 	_skr_cmd_release(ctx.cmd);
@@ -481,11 +483,13 @@ int32_t skr_buffer_dma_fd(const skr_buffer_t* buffer) {
 }
 
 // A fence wait alone doesn't make device writes visible to the host
-VkBufferMemoryBarrier _skr_readback_host_barrier(VkBuffer staging, VkDeviceSize size) {
-	return (VkBufferMemoryBarrier){
-		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-		.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask       = VK_ACCESS_HOST_READ_BIT,
+VkBufferMemoryBarrier2 _skr_readback_host_barrier(VkBuffer staging, VkDeviceSize size) {
+	return (VkBufferMemoryBarrier2){
+		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+		.srcStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT,
+		.srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		.dstStageMask        = VK_PIPELINE_STAGE_2_HOST_BIT,
+		.dstAccessMask       = VK_ACCESS_2_HOST_READ_BIT,
 		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.buffer              = staging,
@@ -520,26 +524,35 @@ skr_err_ skr_buffer_readback(const skr_buffer_t* buffer, skr_buffer_readback_t* 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
 	// Order the copy after shader writes and the initial-data upload
-	vkCmdPipelineBarrier(ctx.cmd, _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &(VkBufferMemoryBarrier){
-		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-		.srcAccessMask       = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT,
+	VkBufferMemoryBarrier2 before_copy = {
+		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+		.srcStageMask        = _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+		.srcAccessMask       = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		.dstStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT,
+		.dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT,
 		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.buffer              = buffer->buffer,
 		.offset              = 0,
 		.size                = buffer->size,
-	}, 0, NULL);
+	};
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+		.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.bufferMemoryBarrierCount = 1,
+		.pBufferMemoryBarriers    = &before_copy,
+	});
 
 	vkCmdCopyBuffer(ctx.cmd, buffer->buffer, staging_buffer, 1, &(VkBufferCopy){ .size = buffer->size });
 
-	// Later shader writes after the copy (WAR with the next dispatch), and the
-	// copied bytes visible to the host once the fence signals
-	VkBufferMemoryBarrier after_copy[2] = {
+	// Later shader writes wait on the copy (WAR: execution-only, no cache flush),
+	// and the copied bytes become visible to the host once the fence signals.
+	VkBufferMemoryBarrier2 after_copy[2] = {
 		{
-			.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-			.srcAccessMask       = VK_ACCESS_TRANSFER_READ_BIT,
-			.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+			.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+			.srcStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT,
+			.srcAccessMask       = 0,
+			.dstStageMask        = _SKR_SHADER_STAGES,
+			.dstAccessMask       = 0,
 			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 			.buffer              = buffer->buffer,
@@ -548,7 +561,11 @@ skr_err_ skr_buffer_readback(const skr_buffer_t* buffer, skr_buffer_readback_t* 
 		},
 		_skr_readback_host_barrier(staging_buffer, buffer->size),
 	};
-	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 2, after_copy, 0, NULL);
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+		.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.bufferMemoryBarrierCount = 2,
+		.pBufferMemoryBarriers    = after_copy,
+	});
 
 	// Future before release, matching skr_tex_readback: release submits this
 	// command buffer when the readback isn't nested inside a larger batch

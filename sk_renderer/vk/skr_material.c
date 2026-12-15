@@ -557,22 +557,28 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 		case skr_register_constant: { // cbuffer, (b in HLSL)
 			const skr_buffer_t* buffer = _skr_bind_buffer(globals, &binds[i]);
 			if (!buffer) return (int32_t)i;
-			bool     own    = buffer == binds[i].buffer;
-			uint32_t offset = own ? binds[i].buffer_offset : 0;
-			uint32_t range  = own ? binds[i].buffer_range  : 0;
+			bool     own     = buffer == binds[i].buffer;
+			uint32_t offset  = own ? binds[i].buffer_offset : 0;
+			uint32_t range   = own ? binds[i].buffer_range  : 0;
+			uint32_t buf_idx = ref_writes->buffer_ct;
 
 			_skr_write_buffer(ref_writes, (uint32_t)slot, false, buffer->buffer, buffer->uid, offset, range > 0 ? range : buffer->size);
-			if (graphics && (buffer->type & skr_buffer_type_storage)) ref_writes->draw_reads = true;
+			if (buffer->use & skr_use_compute_write) {
+				if (buf_idx < _SKR_SHADER_MAX_BUFFERS) ref_writes->read_buf_mask |= (uint16_t)(1u << buf_idx);
+				if (graphics)                          ref_writes->draw_reads     = true;
+			}
 		} break;
 		case skr_register_read_buffer: { // StructuredBuffer, (t in HLSL)
 			const skr_buffer_t* buffer = _skr_bind_buffer(globals, &binds[i]);
 			if (!buffer) return (int32_t)i;
-			bool     own    = buffer == binds[i].buffer;
-			uint32_t offset = own ? binds[i].buffer_offset : 0;
-			uint32_t range  = own ? binds[i].buffer_range  : 0;
+			bool     own     = buffer == binds[i].buffer;
+			uint32_t offset  = own ? binds[i].buffer_offset : 0;
+			uint32_t range   = own ? binds[i].buffer_range  : 0;
+			uint32_t buf_idx = ref_writes->buffer_ct;
 
 			_skr_write_buffer(ref_writes, (uint32_t)slot, true, buffer->buffer, buffer->uid, offset, range > 0 ? range : buffer->size);
-			if (graphics) ref_writes->draw_reads = true; // storage buffers are all compute-writable
+			if (buf_idx < _SKR_SHADER_MAX_BUFFERS) ref_writes->read_buf_mask |= (uint16_t)(1u << buf_idx);
+			if (graphics && (buffer->use & skr_use_compute_write)) ref_writes->draw_reads = true;
 		} break;
 		case skr_register_texture: { // Textures (Texture2D, etc.) (t in HLSL)
 			const skr_tex_t* tex = _skr_bind_tex(globals, &binds[i]);
@@ -596,19 +602,35 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 				view     = view_tex->array_view;
 				uid      = view_tex->bind_uid | (1ull << 63);
 			}
+			uint32_t img_idx = ref_writes->image_ct;
 			_skr_write_image(ref_writes, (uint32_t)slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampler, view, uid, view_tex->rest_layout);
+			if (img_idx < _SKR_SHADER_MAX_IMAGES) {
+				ref_writes->images[img_idx]  = view_tex->image;
+				ref_writes->read_img_mask   |= (uint16_t)(1u << img_idx);
+			}
 			if (graphics && (tex->flags & skr_tex_flags_compute)) ref_writes->draw_reads = true;
 		} break;
 		case skr_register_readwrite: { // RWStructuredBuffer (u in HLSL)
 			const skr_buffer_t* buffer = _skr_bind_buffer(globals, &binds[i]);
 			if (!buffer) return (int32_t)i;
-			bool     own    = buffer == binds[i].buffer;
-			uint32_t offset = own ? binds[i].buffer_offset : 0;
-			uint32_t range  = own ? binds[i].buffer_range  : 0;
+			bool     own     = buffer == binds[i].buffer;
+			uint32_t offset  = own ? binds[i].buffer_offset : 0;
+			uint32_t range   = own ? binds[i].buffer_range  : 0;
+			uint32_t buf_idx = ref_writes->buffer_ct;
 
 			_skr_write_buffer(ref_writes, (uint32_t)slot, true, buffer->buffer, buffer->uid, offset, range > 0 ? range : buffer->size);
-			if (graphics) ref_writes->draw_reads = true; // storage buffers are all compute-writable
-			if (stage_mask & (skr_stage_vertex | skr_stage_pixel)) _skr_cmd_note_writes(_skr_write_graphics);
+			if (buf_idx < _SKR_SHADER_MAX_BUFFERS) {
+				uint16_t bit = (uint16_t)(1u << buf_idx);
+				ref_writes->write_buf_mask |= bit;
+				ref_writes->read_buf_mask  |= bit;
+			}
+			uint8_t usage = _skr_write_usage_fs | _skr_write_usage_vs | _skr_write_usage_indirect;
+			if (buffer->type & skr_buffer_type_vertex)               usage |= _skr_write_usage_vertex;
+			if (buffer->type & skr_buffer_type_index)                usage |= _skr_write_usage_index;
+			if (buffer->type & skr_buffer_type_constant)             usage |= _skr_write_usage_uniform;
+			if (buffer->use  & (skr_use_readback | skr_use_export))  usage |= _skr_write_usage_host;
+			ref_writes->write_usage |= usage;
+			if (graphics) ref_writes->draw_reads = true;
 		} break;
 		case skr_register_readwrite_tex: { // Storage images (RWTexture2D, etc.)
 			const skr_tex_t* tex = _skr_bind_tex(globals, &binds[i]);
@@ -617,9 +639,16 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 			// _skr_tex_sample_layout returns GENERAL for compute-flagged textures —
 			// same value the spec mandates for STORAGE_IMAGE, but routes through the
 			// single canonical-layout helper for consistency with the sampled path.
+			uint32_t img_idx = ref_writes->image_ct;
 			_skr_write_image(ref_writes, (uint32_t)slot, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, tex->sampler, tex->view, tex->bind_uid, _skr_tex_sample_layout(tex));
+			if (img_idx < _SKR_SHADER_MAX_IMAGES) {
+				uint16_t bit = (uint16_t)(1u << img_idx);
+				ref_writes->images[img_idx]  = tex->image;
+				ref_writes->write_img_mask  |= bit;
+				ref_writes->read_img_mask   |= bit;
+			}
+			ref_writes->write_usage |= _skr_write_usage_fs | _skr_write_usage_vs | ((tex->flags & skr_tex_flags_writeable) ? _skr_write_usage_attachment : 0);
 			if (graphics) ref_writes->draw_reads = true;
-			if (stage_mask & (skr_stage_vertex | skr_stage_pixel)) _skr_cmd_note_writes(_skr_write_graphics);
 		} break;
 		case skr_register_input_attachment: { // Input attachments (SubpassInput)
 			skr_tex_t* tex = binds[i].texture;
@@ -649,6 +678,7 @@ int32_t _skr_material_add_writes(const skr_material_bind_t* binds, uint32_t bind
 		} break;
 		default: break;}
 	}
-	if (ref_writes->draw_reads) _skr_cmd_note_draw_reads();
+	if (graphics && ref_writes->write_usage) _skr_cmd_note_writes(_skr_write_graphics, ref_writes->write_usage);
+	if (ref_writes->draw_reads)              _skr_cmd_note_draw_reads();
 	return -1;
 }

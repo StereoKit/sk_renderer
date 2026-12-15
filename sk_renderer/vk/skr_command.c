@@ -24,6 +24,26 @@ static void         _skr_shared_pools_free(_skr_cmd_ring_slot_t* ref_slot);
 
 bool _skr_cmd_init(void) {
 	memset(_skr_vk.thread_pools, 0, sizeof(_skr_vk.thread_pools));
+	_skr_vk.queue_timeline     = VK_NULL_HANDLE;
+	_skr_vk.queue_timeline_val = _skr_gen_floor;
+	if (_skr_vk.has_timeline_semaphore) {
+		VkSemaphoreTypeCreateInfo type_info = {
+			.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+			.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+			.initialValue  = _skr_gen_floor,
+		};
+		VkResult vr = vkCreateSemaphore(_skr_vk.device, &(VkSemaphoreCreateInfo){
+			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+			.pNext = &type_info,
+		}, NULL, &_skr_vk.queue_timeline);
+		if (vr != VK_SUCCESS) {
+			skr_log(skr_log_warning, "vkCreateSemaphore (timeline): 0x%X", (uint32_t)vr);
+			_skr_vk.queue_timeline         = VK_NULL_HANDLE;
+			_skr_vk.has_timeline_semaphore = false;
+		} else {
+			_skr_set_debug_name(_skr_vk.device, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)_skr_vk.queue_timeline, "Queue_Timeline_Semaphore");
+		}
+	}
 	return true;
 }
 
@@ -61,6 +81,10 @@ void _skr_cmd_shutdown(void) {
 		}
 		_skr_free(_skr_vk.marker_chunks[c]);
 		_skr_vk.marker_chunks[c] = NULL;
+	}
+	if (_skr_vk.queue_timeline != VK_NULL_HANDLE) {
+		vkDestroySemaphore(_skr_vk.device, _skr_vk.queue_timeline, NULL);
+		_skr_vk.queue_timeline = VK_NULL_HANDLE;
 	}
 	_skr_vk.marker_next = 0;
 	_skr_destroy_drain();
@@ -281,12 +305,17 @@ static _skr_cmd_ring_slot_t *_skr_cmd_ring_begin(_skr_vk_thread_t* ref_pool) {
 // Descriptor writes
 
 void _skr_desc_writes_begin(_skr_desc_writes_t* out_writes, int32_t material_idx) {
-	out_writes->write_ct  = 0;
-	out_writes->buffer_ct = 0;
-	out_writes->image_ct  = 0;
-	out_writes->draw_reads = false;
-	out_writes->dyn       = (_skr_dyn_offsets_t){0};
-	out_writes->dyn.count = _skr_pipeline_get_dyn_bindings(material_idx, out_writes->dyn.bindings);
+	out_writes->write_ct       = 0;
+	out_writes->buffer_ct      = 0;
+	out_writes->image_ct       = 0;
+	out_writes->write_buf_mask = 0;
+	out_writes->read_buf_mask  = 0;
+	out_writes->write_img_mask = 0;
+	out_writes->read_img_mask  = 0;
+	out_writes->write_usage    = 0;
+	out_writes->draw_reads     = false;
+	out_writes->dyn            = (_skr_dyn_offsets_t){0};
+	out_writes->dyn.count      = _skr_pipeline_get_dyn_bindings(material_idx, out_writes->dyn.bindings);
 }
 
 // Every buffer descriptor goes through here, so the layout's choice of dynamic
@@ -497,7 +526,7 @@ static uint64_t _skr_material_key(const skr_material_bind_t* binds, uint32_t bin
 
 // Rebuilds the entry from the full write path. False leaves it empty, which
 // is the case for writes the template doesn't cover in full.
-static bool _skr_material_cache_fill(_skr_desc_cache_t* ref_cache, _skr_desc_cache_entry_t* ref_entry, const _skr_material_layout_t* layouts, const skr_material_bind_t* binds, uint32_t bind_ct, const _skr_desc_writes_t* writes) {
+static bool _skr_material_cache_fill(_skr_desc_cache_t* ref_cache, _skr_desc_cache_entry_t* ref_entry, const _skr_material_layout_t* layouts, const _skr_desc_writes_t* writes) {
 	ref_entry->key = 0;
 	if (layouts->gfx_template == VK_NULL_HANDLE || writes->write_ct != layouts->gfx_count) return false;
 
@@ -520,11 +549,7 @@ static bool _skr_material_cache_fill(_skr_desc_cache_t* ref_cache, _skr_desc_cac
 	}
 	if (filled != (1ull << layouts->gfx_count) - 1) return false;
 
-	ref_entry->note_writes = false;
-	for (uint32_t i = 0; i < bind_ct; i++) {
-		bool rw = binds[i].bind.register_type == skr_register_readwrite || binds[i].bind.register_type == skr_register_readwrite_tex;
-		if (rw && (binds[i].bind.stage_bits & (skr_stage_vertex | skr_stage_pixel))) ref_entry->note_writes = true;
-	}
+	ref_entry->write_usage  = writes->write_usage;
 	ref_entry->note_reads   = writes->draw_reads;
 	ref_entry->layout       = layouts->layout;
 	ref_entry->gfx_template = layouts->gfx_template;
@@ -570,14 +595,14 @@ bool _skr_bind_material(VkCommandBuffer cmd, int32_t material_idx, int32_t bind_
 		*out_fail_idx = _skr_material_add_writes(binds, bind_count, (skr_stage_)(skr_stage_vertex | skr_stage_pixel), true, ignore_slots, 1, &desc);
 		if (*out_fail_idx >= 0) return false;
 
-		if (!_skr_material_cache_fill(cache, entry, layouts, binds, bind_count, &desc))
+		if (!_skr_material_cache_fill(cache, entry, layouts, &desc))
 			return _skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SKSC_SET_MATERIAL, bind_start, layouts->layout, layouts->descriptor_layout, &desc);
 		entry->key        = key;
 		entry->layout_uid = layouts->descriptor_layout.uid;
 		entry->params_uid = params.uid;
 	}
 
-	if (entry->note_writes) _skr_cmd_note_writes(_skr_write_graphics);
+	if (entry->write_usage) _skr_cmd_note_writes(_skr_write_graphics, entry->write_usage);
 	if (entry->note_reads)  _skr_cmd_note_draw_reads();
 	if (_skr_vk.has_push_descriptors) {
 		if (entry->param_idx >= 0)
@@ -810,59 +835,417 @@ void _skr_cmd_bind_shared_set(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 	vkCmdBindDescriptorSets(cmd, bind_point, _skr_vk.shared_pipeline_layout, SKSC_SET_SHARED, 1, &set, 0, NULL);
 }
 
-void _skr_cmd_note_writes(uint32_t writes) {
+static VkPipelineStageFlags _skr_stage2_to_1_raw(VkPipelineStageFlags2 s) {
+	VkPipelineStageFlags out = (VkPipelineStageFlags)(s & 0xFFFFFFFFull);
+	if (s & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT))
+		out |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	if (s & (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT))
+		out |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+	return out;
+}
+
+static VkAccessFlags _skr_access2_to_1(VkAccessFlags2 a) {
+	VkAccessFlags out = (VkAccessFlags)(a & 0xFFFFFFFFull);
+	if (a & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT))
+		out |= VK_ACCESS_SHADER_READ_BIT;
+	if (a & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+		out |= VK_ACCESS_SHADER_WRITE_BIT;
+	return out;
+}
+
+void _skr_cmd_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
+	if (_skr_vk.has_sync2) {
+		_skr_vk.cmd_pipeline_barrier2(cmd, info);
+		return;
+	}
+
+	VkMemoryBarrier       mem[4];
+	VkBufferMemoryBarrier buf[4];
+	VkImageMemoryBarrier  img[4];
+	uint32_t              mem_ct    = 0;
+	uint32_t              buf_ct    = 0;
+	uint32_t              img_ct    = 0;
+	VkPipelineStageFlags  src_stage = 0;
+	VkPipelineStageFlags  dst_stage = 0;
+
+	assert(info->memoryBarrierCount       <= 4);
+	assert(info->bufferMemoryBarrierCount <= 4);
+	assert(info->imageMemoryBarrierCount  <= 4);
+
+	for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
+		const VkMemoryBarrier2* b = &info->pMemoryBarriers[i];
+		src_stage |= _skr_stage2_to_1_raw(b->srcStageMask);
+		dst_stage |= _skr_stage2_to_1_raw(b->dstStageMask);
+		VkAccessFlags sa = _skr_access2_to_1(b->srcAccessMask);
+		VkAccessFlags da = _skr_access2_to_1(b->dstAccessMask);
+		if (sa | da) {
+			mem[mem_ct++] = (VkMemoryBarrier){
+				.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+				.srcAccessMask = sa,
+				.dstAccessMask = da,
+			};
+		}
+	}
+	for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
+		const VkBufferMemoryBarrier2* b = &info->pBufferMemoryBarriers[i];
+		src_stage |= _skr_stage2_to_1_raw(b->srcStageMask);
+		dst_stage |= _skr_stage2_to_1_raw(b->dstStageMask);
+		buf[buf_ct++] = (VkBufferMemoryBarrier){
+			.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+			.srcAccessMask       = _skr_access2_to_1(b->srcAccessMask),
+			.dstAccessMask       = _skr_access2_to_1(b->dstAccessMask),
+			.srcQueueFamilyIndex = b->srcQueueFamilyIndex,
+			.dstQueueFamilyIndex = b->dstQueueFamilyIndex,
+			.buffer              = b->buffer,
+			.offset              = b->offset,
+			.size                = b->size,
+		};
+	}
+	for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
+		const VkImageMemoryBarrier2* b = &info->pImageMemoryBarriers[i];
+		src_stage |= _skr_stage2_to_1_raw(b->srcStageMask);
+		dst_stage |= _skr_stage2_to_1_raw(b->dstStageMask);
+		img[img_ct++] = (VkImageMemoryBarrier){
+			.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask       = _skr_access2_to_1(b->srcAccessMask),
+			.dstAccessMask       = _skr_access2_to_1(b->dstAccessMask),
+			.oldLayout           = b->oldLayout,
+			.newLayout           = b->newLayout,
+			.srcQueueFamilyIndex = b->srcQueueFamilyIndex,
+			.dstQueueFamilyIndex = b->dstQueueFamilyIndex,
+			.image               = b->image,
+			.subresourceRange    = b->subresourceRange,
+		};
+	}
+
+	if (src_stage == 0) src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+	if (dst_stage == 0) dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, info->dependencyFlags,
+		mem_ct, mem_ct ? mem : NULL,
+		buf_ct, buf_ct ? buf : NULL,
+		img_ct, img_ct ? img : NULL);
+}
+
+static bool _skr_track_has_buf(const VkBuffer* list, uint8_t count, VkBuffer handle) {
+	for (uint8_t i = 0; i < count; i++)
+		if (list[i] == handle) return true;
+	return false;
+}
+
+static bool _skr_track_has_img(const VkImage* list, uint8_t count, VkImage handle) {
+	for (uint8_t i = 0; i < count; i++)
+		if (list[i] == handle) return true;
+	return false;
+}
+
+static void _skr_track_add_buf(VkBuffer* list, uint8_t* ref_count, bool* ref_all, VkBuffer handle) {
+	if (*ref_all || handle == VK_NULL_HANDLE) return;
+	if (_skr_track_has_buf(list, *ref_count, handle)) return;
+	if (*ref_count >= _SKR_TRACK_BUFS) { *ref_all = true; return; }
+	list[(*ref_count)++] = handle;
+}
+
+static void _skr_track_add_img(VkImage* list, uint8_t* ref_count, bool* ref_all, VkImage handle) {
+	if (*ref_all || handle == VK_NULL_HANDLE) return;
+	if (_skr_track_has_img(list, *ref_count, handle)) return;
+	if (*ref_count >= _SKR_TRACK_IMGS) { *ref_all = true; return; }
+	list[(*ref_count)++] = handle;
+}
+
+static VkPipelineStageFlags2 _skr_writers_src_stage(uint32_t writers) {
+	VkPipelineStageFlags2 stage = 0;
+	if (writers & _skr_write_compute)  stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	if (writers & _skr_write_graphics) stage |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	return stage;
+}
+
+void _skr_cmd_note_writes(uint32_t writes, uint8_t usage) {
 	_skr_vk_thread_t* thread = _skr_cmd_get_thread();
-	thread->pending_draw    |= writes;
-	thread->pending_compute |= writes;
-	thread->pending_host    |= writes;
+	uint8_t draw_usage = usage & (uint8_t)~(_skr_write_usage_host | _skr_write_usage_indirect);
+	if (draw_usage) {
+		thread->pending_draw       |= writes;
+		thread->pending_draw_usage |= draw_usage;
+	}
+	thread->pending_compute       |= writes;
+	thread->pending_compute_usage |= usage;
+	if (usage & _skr_write_usage_indirect) thread->pending_indirect |= writes;
+	if (usage & _skr_write_usage_host)     thread->pending_host     |= writes;
+	if (writes & _skr_write_graphics)      thread->dirty_all         = true;
 }
 
 void _skr_cmd_note_draw_reads(void) {
 	_skr_cmd_get_thread()->draw_reads = true;
 }
 
-// One barrier from every pending writer stage, and from read_stages, to the
-// consumer about to run. Writes stay pending for the consumers dst_stage doesn't cover.
-static void _skr_flush_pending_writes(_skr_vk_thread_t* thread, VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access, VkPipelineStageFlags read_stages) {
-	const VkPipelineStageFlags draw_stages    = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-	const VkPipelineStageFlags compute_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-	bool     to_draw    = (dst_stage & draw_stages)                != 0;
-	bool     to_compute = (dst_stage & compute_stages)             != 0;
-	bool     to_host    = (dst_stage & VK_PIPELINE_STAGE_HOST_BIT) != 0;
-	uint32_t writes     = (to_draw ? thread->pending_draw : 0) | (to_compute ? thread->pending_compute : 0) | (to_host ? thread->pending_host : 0);
-	if (writes == 0 && read_stages == 0) return;
+static uint8_t _skr_draw_dst_scope(uint8_t usage, bool allow_vertex_input, bool allow_vertex_shader, bool allow_color_attachment, VkPipelineStageFlags2* out_stage, VkAccessFlags2* out_access) {
+	VkPipelineStageFlags2 stage   = 0;
+	VkAccessFlags2        access  = 0;
+	uint8_t               flushed = 0;
 
-	VkPipelineStageFlags src_stage = read_stages;
-	if (writes & _skr_write_compute)  src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-	if (writes & _skr_write_graphics) src_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-	if (to_draw)    thread->pending_draw    = 0;
-	if (to_compute) thread->pending_compute = 0;
-	if (to_host)    thread->pending_host    = 0;
+	if (usage & _skr_write_usage_fs) {
+		stage   |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+		access  |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+		flushed |= _skr_write_usage_fs;
+	}
+	if (allow_vertex_shader && (usage & _skr_write_usage_vs)) {
+		stage   |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+		access  |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+		flushed |= _skr_write_usage_vs;
+	}
+	if ((usage & _skr_write_usage_uniform) && (flushed & (_skr_write_usage_fs | _skr_write_usage_vs))) {
+		access  |= VK_ACCESS_2_UNIFORM_READ_BIT;
+		if (allow_vertex_shader) flushed |= _skr_write_usage_uniform;
+	}
+	if (allow_vertex_input && (usage & _skr_write_usage_vertex)) {
+		stage   |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+		access  |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+		flushed |= _skr_write_usage_vertex;
+	}
+	if (allow_vertex_input && (usage & _skr_write_usage_index)) {
+		stage   |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+		access  |= VK_ACCESS_2_INDEX_READ_BIT;
+		flushed |= _skr_write_usage_index;
+	}
+	if (allow_color_attachment && (usage & _skr_write_usage_attachment)) {
+		stage   |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+		access  |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+		flushed |= _skr_write_usage_attachment;
+	}
 
-	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, writes != 0 ? 1 : 0, &(VkMemoryBarrier){
-		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask = dst_access,
-	}, 0, NULL, 0, NULL);
+	*out_stage  = stage;
+	*out_access = access;
+	return flushed;
 }
 
-void _skr_cmd_flush_writes(VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
-	_skr_flush_pending_writes(_skr_cmd_get_thread(), cmd, dst_stage, dst_access, 0);
+void _skr_cmd_flush_for_draw(VkCommandBuffer cmd, bool allow_indirect, bool allow_vertex_input, bool allow_vertex_shader, bool allow_color_attachment) {
+	_skr_vk_thread_t* thread         = _skr_cmd_get_thread();
+	bool              flush_indirect = allow_indirect && thread->pending_indirect != 0;
+	if (thread->pending_draw == 0 && !flush_indirect) return;
+
+	VkPipelineStageFlags2 dst_stage  = 0;
+	VkAccessFlags2        dst_access = 0;
+	uint8_t               flushed    = 0;
+	uint32_t              writers    = 0;
+	if (thread->pending_draw != 0) {
+		flushed = _skr_draw_dst_scope(thread->pending_draw_usage, allow_vertex_input, allow_vertex_shader, allow_color_attachment, &dst_stage, &dst_access);
+		if (dst_stage != 0) writers |= thread->pending_draw;
+	}
+	if (flush_indirect) {
+		writers    |= thread->pending_indirect;
+		dst_stage  |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+		dst_access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+	}
+	if (dst_stage == 0) return;
+
+	VkMemoryBarrier2 barrier = {
+		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+		.srcStageMask  = _skr_writers_src_stage(writers),
+		.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		.dstStageMask  = dst_stage,
+		.dstAccessMask = dst_access,
+	};
+	_skr_cmd_barrier(cmd, &(VkDependencyInfo){
+		.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.memoryBarrierCount = 1,
+		.pMemoryBarriers    = &barrier,
+	});
+
+	if (flushed) {
+		thread->pending_draw_usage &= (uint8_t)~flushed;
+		if (thread->pending_draw_usage == 0) thread->pending_draw = 0;
+	}
+	if (flush_indirect) thread->pending_indirect = 0;
+}
+
+void _skr_cmd_flush_for_compute(VkCommandBuffer cmd, const _skr_desc_writes_t* writes, VkBuffer opt_indirect) {
+	_skr_vk_thread_t* thread = _skr_cmd_get_thread();
+
+	bool need_indirect = opt_indirect != VK_NULL_HANDLE && thread->pending_indirect != 0;
+	bool need_mem      = need_indirect;
+	if (!need_mem && thread->pending_compute != 0) {
+		if (thread->dirty_all || (thread->pending_compute & _skr_write_graphics)) {
+			need_mem = true;
+		} else {
+			uint16_t buf_mask = (uint16_t)(writes->read_buf_mask | writes->write_buf_mask);
+			for (uint32_t i = 0; i < writes->buffer_ct && !need_mem; i++)
+				if ((buf_mask & (1u << i)) && _skr_track_has_buf(thread->dirty_bufs, thread->dirty_buf_ct, writes->buffer_infos[i].buffer))
+					need_mem = true;
+			uint16_t img_mask = (uint16_t)(writes->read_img_mask | writes->write_img_mask);
+			for (uint32_t i = 0; i < writes->image_ct && !need_mem; i++)
+				if ((img_mask & (1u << i)) && _skr_track_has_img(thread->dirty_imgs, thread->dirty_img_ct, writes->images[i]))
+					need_mem = true;
+		}
+	}
+
+	bool need_war = false;
+	if (!need_mem && (writes->write_buf_mask || writes->write_img_mask)) {
+		if (thread->read_all) {
+			need_war = true;
+		} else {
+			for (uint32_t i = 0; i < writes->buffer_ct && !need_war; i++)
+				if ((writes->write_buf_mask & (1u << i)) && _skr_track_has_buf(thread->read_bufs, thread->read_buf_ct, writes->buffer_infos[i].buffer))
+					need_war = true;
+			for (uint32_t i = 0; i < writes->image_ct && !need_war; i++)
+				if ((writes->write_img_mask & (1u << i)) && _skr_track_has_img(thread->read_imgs, thread->read_img_ct, writes->images[i]))
+					need_war = true;
+		}
+	}
+
+	bool need_draw_war = thread->draw_reads && writes->write_usage != 0;
+	if (!need_mem && !need_war && !need_draw_war) return;
+
+	VkMemoryBarrier2 barriers[2];
+	uint32_t         count = 0;
+
+	if (need_mem) {
+		uint32_t              writers    = thread->pending_compute | (need_indirect ? thread->pending_indirect : 0);
+		VkPipelineStageFlags2 dst_stage  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | (need_indirect ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0);
+		VkAccessFlags2        dst_access = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+			| (need_indirect ? VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT : 0)
+			| ((thread->pending_compute_usage & _skr_write_usage_uniform) ? VK_ACCESS_2_UNIFORM_READ_BIT : 0);
+		barriers[count++] = (VkMemoryBarrier2){
+			.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask  = _skr_writers_src_stage(writers),
+			.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			.dstStageMask  = dst_stage,
+			.dstAccessMask = dst_access,
+		};
+		thread->pending_compute       = 0;
+		thread->pending_compute_usage = 0;
+		if (need_indirect) thread->pending_indirect = 0;
+		thread->dirty_buf_ct = 0;
+		thread->dirty_img_ct = 0;
+		thread->dirty_all    = false;
+		thread->read_buf_ct  = 0;
+		thread->read_img_ct  = 0;
+		thread->read_all     = false;
+	} else if (need_war) {
+		barriers[count++] = (VkMemoryBarrier2){
+			.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+			.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		};
+		thread->read_buf_ct = 0;
+		thread->read_img_ct = 0;
+		thread->read_all    = false;
+	}
+
+	if (need_draw_war) {
+		barriers[count++] = (VkMemoryBarrier2){
+			.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask  = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		};
+		thread->draw_reads = false;
+	}
+
+	_skr_cmd_barrier(cmd, &(VkDependencyInfo){
+		.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.memoryBarrierCount = count,
+		.pMemoryBarriers    = barriers,
+	});
+}
+
+void _skr_cmd_note_compute_dispatch(const _skr_desc_writes_t* writes, VkBuffer opt_indirect) {
+	_skr_vk_thread_t* thread = _skr_cmd_get_thread();
+	if (opt_indirect != VK_NULL_HANDLE)
+		_skr_track_add_buf(thread->read_bufs, &thread->read_buf_ct, &thread->read_all, opt_indirect);
+	for (uint32_t i = 0; i < writes->buffer_ct; i++) {
+		if (writes->read_buf_mask  & (1u << i)) _skr_track_add_buf(thread->read_bufs,  &thread->read_buf_ct,  &thread->read_all,  writes->buffer_infos[i].buffer);
+		if (writes->write_buf_mask & (1u << i)) _skr_track_add_buf(thread->dirty_bufs, &thread->dirty_buf_ct, &thread->dirty_all, writes->buffer_infos[i].buffer);
+	}
+	for (uint32_t i = 0; i < writes->image_ct; i++) {
+		if (writes->read_img_mask  & (1u << i)) _skr_track_add_img(thread->read_imgs,  &thread->read_img_ct,  &thread->read_all,  writes->images[i]);
+		if (writes->write_img_mask & (1u << i)) _skr_track_add_img(thread->dirty_imgs, &thread->dirty_img_ct, &thread->dirty_all, writes->images[i]);
+	}
+	if (writes->write_usage)
+		_skr_cmd_note_writes(_skr_write_compute, writes->write_usage);
 }
 
 // Ends and submits the recording slot. Callers own ref_count and keep it
 // above zero until this returns, see _skr_cmd_release.
 static skr_future_t _skr_cmd_submit(_skr_vk_thread_t* ref_pool, const VkSemaphore* opt_waits, uint32_t wait_count, const VkSemaphore* opt_signals, uint32_t signal_count) {
 	_skr_cmd_ring_slot_t* slot = &ref_pool->cmd_ring[ref_pool->cur];
-	// Later submissions and host reads see every write recorded here, and later
-	// dispatches wait for draws that read what they may overwrite
-	bool                 writes = (ref_pool->pending_draw | ref_pool->pending_compute | ref_pool->pending_host) != 0;
-	VkPipelineStageFlags reads  = ref_pool->draw_reads ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0;
-	ref_pool->draw_reads = false;
-	_skr_flush_pending_writes(ref_pool, slot->cmd,
-		writes ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT                           : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		writes ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT : 0,
-		reads);
+
+	// Flush only the consumer stages that haven't already seen this CB's writes,
+	// and keep draw_reads separate so fragment shaders don't stall frame N+1 draws
+	VkMemoryBarrier2 barriers[3];
+	uint32_t         barrier_ct = 0;
+
+	uint32_t writers_gpu = ref_pool->pending_draw | ref_pool->pending_compute | ref_pool->pending_indirect;
+	if (writers_gpu != 0) {
+		VkPipelineStageFlags2 dst_stage  = 0;
+		VkAccessFlags2        dst_access = 0;
+		if (ref_pool->pending_draw) {
+			_skr_draw_dst_scope(ref_pool->pending_draw_usage, true, true, true, &dst_stage, &dst_access);
+		}
+		if (ref_pool->pending_compute) {
+			dst_stage  |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+			dst_access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+			            | ((ref_pool->pending_compute_usage & _skr_write_usage_uniform) ? VK_ACCESS_2_UNIFORM_READ_BIT : 0);
+		}
+		if (ref_pool->pending_indirect) {
+			dst_stage  |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+			dst_access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+		}
+		if (dst_stage != 0) {
+			barriers[barrier_ct++] = (VkMemoryBarrier2){
+				.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+				.srcStageMask  = _skr_writers_src_stage(writers_gpu),
+				.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+				.dstStageMask  = dst_stage,
+				.dstAccessMask = dst_access,
+			};
+		}
+	}
+	if (ref_pool->pending_host != 0) {
+		barriers[barrier_ct++] = (VkMemoryBarrier2){
+			.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask  = _skr_writers_src_stage(ref_pool->pending_host),
+			.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			.dstStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
+			.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+		};
+	}
+	if (ref_pool->draw_reads) {
+		barriers[barrier_ct++] = (VkMemoryBarrier2){
+			.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask  = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		};
+	}
+
+	ref_pool->pending_draw          = 0;
+	ref_pool->pending_compute       = 0;
+	ref_pool->pending_indirect      = 0;
+	ref_pool->pending_host          = 0;
+	ref_pool->pending_draw_usage    = 0;
+	ref_pool->pending_compute_usage = 0;
+	ref_pool->draw_reads               = false;
+	ref_pool->dirty_buf_ct             = 0;
+	ref_pool->dirty_img_ct             = 0;
+	ref_pool->read_buf_ct              = 0;
+	ref_pool->read_img_ct              = 0;
+	ref_pool->dirty_all                = false;
+	ref_pool->read_all                 = false;
+
+	if (barrier_ct > 0) {
+		if (_skr_vk.has_sync2) {
+			_skr_cmd_barrier(slot->cmd, &(VkDependencyInfo){
+				.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+				.memoryBarrierCount = barrier_ct,
+				.pMemoryBarriers    = barriers,
+			});
+		} else {
+			for (uint32_t i = 0; i < barrier_ct; i++) {
+				_skr_cmd_barrier(slot->cmd, &(VkDependencyInfo){
+					.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+					.memoryBarrierCount = 1,
+					.pMemoryBarriers    = &barriers[i],
+				});
+			}
+		}
+	}
 	vkEndCommandBuffer(slot->cmd);
 
 	assert(wait_count   <= SKR_MAX_SURFACES     && "Wait count exceeds maximum surfaces");
@@ -973,6 +1356,24 @@ static void _skr_marker_grow(uint32_t chunk_idx) {
 // order, including work other threads or an OpenXR runtime put on the queue
 skr_future_t skr_future_get_queue(void) {
 	if (!_skr_future_enter()) return (skr_future_t){0};
+	if (_skr_vk.queue_timeline != VK_NULL_HANDLE) {
+		mtx_lock(_skr_vk.graphics_queue_mutex);
+		uint64_t val = ++_skr_vk.queue_timeline_val;
+		VkTimelineSemaphoreSubmitInfo timeline_info = {
+			.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+			.signalSemaphoreValueCount = 1,
+			.pSignalSemaphoreValues    = &val,
+		};
+		vkQueueSubmit(_skr_vk.graphics_queue, 1, &(VkSubmitInfo){
+			.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+			.pNext                = &timeline_info,
+			.signalSemaphoreCount = 1,
+			.pSignalSemaphores    = &_skr_vk.queue_timeline,
+		}, VK_NULL_HANDLE);
+		mtx_unlock(_skr_vk.graphics_queue_mutex);
+		_skr_future_leave();
+		return (skr_future_t){ .slot = &_skr_vk.queue_timeline, .generation = val };
+	}
 	_skr_marker_t* marker = NULL;
 	while (marker == NULL) {
 		uint32_t chunks = 0;
@@ -1013,6 +1414,13 @@ skr_future_state_ skr_future_check(const skr_future_t* future) {
 	if (!future || !future->slot) return skr_future_state_none;
 	if (!_skr_future_enter()) return skr_future_state_failed;
 	if (!_skr_future_current(future)) { _skr_future_leave(); return skr_future_state_failed; }
+	if (future->slot == &_skr_vk.queue_timeline) {
+		uint64_t done_val = 0;
+		VkResult vr = _skr_vk.get_semaphore_counter_value(_skr_vk.device, _skr_vk.queue_timeline, &done_val);
+		_skr_future_leave();
+		if (vr != VK_SUCCESS) return skr_future_state_failed;
+		return done_val >= future->generation ? skr_future_state_ready : skr_future_state_pending;
+	}
 	_skr_cmd_ring_slot_t* slot = (_skr_cmd_ring_slot_t*)future->slot;
 
 	mtx_lock(_skr_vk.graphics_queue_mutex);
@@ -1031,6 +1439,16 @@ skr_future_state_ skr_future_wait(const skr_future_t* future) {
 	if (!future || !future->slot) return skr_future_state_none;
 	if (!_skr_future_enter()) return skr_future_state_failed;
 	if (!_skr_future_current(future)) { _skr_future_leave(); return skr_future_state_failed; }
+	if (future->slot == &_skr_vk.queue_timeline) {
+		VkResult vr = _skr_vk.wait_semaphores(_skr_vk.device, &(VkSemaphoreWaitInfo){
+			.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+			.semaphoreCount = 1,
+			.pSemaphores    = &_skr_vk.queue_timeline,
+			.pValues        = &future->generation,
+		}, UINT64_MAX);
+		_skr_future_leave();
+		return vr == VK_SUCCESS ? skr_future_state_ready : skr_future_state_failed;
+	}
 	_skr_cmd_ring_slot_t* slot = (_skr_cmd_ring_slot_t*)future->slot;
 
 	// Only this thread can submit its open scope, so that wait would never return

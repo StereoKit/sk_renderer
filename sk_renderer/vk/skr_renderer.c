@@ -402,7 +402,7 @@ static VkRect2D _skr_render_area(skr_recti_t scissor, uint32_t width, uint32_t h
 	return (VkRect2D){ { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
 }
 
-static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask, skr_recti_t area_scissor) {
+static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask, skr_recti_t area_scissor, bool allow_indirect) {
 	// Require at least one attachment (color or depth)
 	if (!color && !depth) return;
 	skr_tex_t* resolve = (opt_resolve && color && color->samples > VK_SAMPLE_COUNT_1_BIT) ? opt_resolve : NULL;
@@ -424,8 +424,8 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 
 	VkCommandBuffer cmd = _skr_cmd_acquire().cmd;
 
-	// Flush pending transitions and compute→graphics barrier BEFORE render pass
-	_skr_cmd_flush_writes(cmd, _SKR_FLUSH_FOR_DRAW_STAGES, _SKR_FLUSH_FOR_DRAW_ACCESS);
+	bool compute_att = (color && (color->flags & skr_tex_flags_compute)) || (resolve && (resolve->flags & skr_tex_flags_compute));
+	_skr_cmd_flush_for_draw(cmd, allow_indirect, true, true, compute_att);
 
 	// Register render pass format with pipeline system
 	skr_pipeline_renderpass_key_t rp_key = {
@@ -505,7 +505,7 @@ static void _skr_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_r
 }
 
 void skr_renderer_begin_pass(skr_tex_t* color, skr_tex_t* depth, skr_tex_t* opt_resolve, skr_clear_ clear, skr_vec4_t clear_color, float clear_depth, uint32_t clear_stencil, uint32_t view_mask, uint32_t correlation_mask) {
-	_skr_begin_pass(color, depth, opt_resolve, clear, clear_color, clear_depth, clear_stencil, view_mask, correlation_mask, (skr_recti_t){0});
+	_skr_begin_pass(color, depth, opt_resolve, clear, clear_color, clear_depth, clear_stencil, view_mask, correlation_mask, (skr_recti_t){0}, true);
 }
 
 void skr_renderer_end_pass(void) {
@@ -606,7 +606,12 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 	}
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_cmd_flush_writes(ctx.cmd, _SKR_FLUSH_FOR_DRAW_STAGES, _SKR_FLUSH_FOR_DRAW_ACCESS);
+	skr_material_bind_t* mat_binds = _skr_bind_pool_get(material->bind_start);
+	bool blit_vs_reads = false;
+	for (uint32_t i = 0; i < material->bind_count; i++) {
+		if (mat_binds[i].bind.stage_bits & skr_stage_vertex) { blit_vs_reads = true; break; }
+	}
+	_skr_cmd_flush_for_draw(ctx.cmd, false, false, blit_vs_reads, (to->flags & skr_tex_flags_compute) != 0);
 
 	_skr_desc_writes_t desc;
 	_skr_desc_writes_begin(&desc, material->pipeline_material_idx);
@@ -619,8 +624,6 @@ void skr_renderer_blit(skr_material_t* material, skr_tex_t* to, skr_recti_t boun
 	// Material texture and buffer binds
 	const sksc_shader_meta_t* meta = &material->key.shader->meta;
 	const int32_t ignore_slots[] = { SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL };
-
-	skr_material_bind_t* mat_binds = _skr_bind_pool_get(material->bind_start);
 
 	// Sources are at rest, which is their sampling layout. A partial blit loads the target.
 	if (!is_full_blit) _skr_tex_init(ctx.cmd, to);
@@ -1085,9 +1088,14 @@ void skr_pass_submit(skr_pass_t* pass) {
 		has_resolve = false;
 	}
 
+	bool has_indirect = false;
+	for (uint32_t i = 0; i < pass->draw_count; i++) {
+		if (pass->draws[i].list && pass->draws[i].list->indirect_count > 0) { has_indirect = true; break; }
+	}
+
 	// --- Single-subpass path (no postfx, no manual resolve) ---
 	if (pass->postfx_count == 0 && !has_resolve) {
-		_skr_begin_pass(pass->color, pass->depth, pass->resolve, pass->clear, pass->clear_color, pass->clear_depth, pass->clear_stencil, view_mask, correlation, pass->scissor);
+		_skr_begin_pass(pass->color, pass->depth, pass->resolve, pass->clear, pass->clear_color, pass->clear_depth, pass->clear_stencil, view_mask, correlation, pass->scissor, has_indirect);
 		skr_renderer_set_viewport(pass->viewport);
 		skr_renderer_set_scissor (pass->scissor);
 		for (uint32_t i = 0; i < pass->draw_count; i++)
@@ -1111,7 +1119,8 @@ void skr_pass_submit(skr_pass_t* pass) {
 
 	_skr_pipeline_lock();
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
-	_skr_cmd_flush_writes(ctx.cmd, _SKR_FLUSH_FOR_DRAW_STAGES, _SKR_FLUSH_FOR_DRAW_ACCESS);
+	bool compute_att = (color && (color->flags & skr_tex_flags_compute)) || (resolve && (resolve->flags & skr_tex_flags_compute)) || (final_output->flags & skr_tex_flags_compute);
+	_skr_cmd_flush_for_draw(ctx.cmd, has_indirect, true, true, compute_att);
 
 	// Depth becomes a postfx input attachment when any postfx shader declares
 	// an input attachment named "depth". Under MSAA the geometry subpass also

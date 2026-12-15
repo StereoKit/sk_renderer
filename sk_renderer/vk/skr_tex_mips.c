@@ -100,10 +100,12 @@ void skr_tex_generate_mips(skr_tex_t* ref_tex, const skr_shader_t* opt_filter_sh
 
 // Caller (skr_tex_generate_mips) has already verified the format supports
 // BLIT_SRC/BLIT_DST and picked filter_mode based on SAMPLED_IMAGE_FILTER_LINEAR.
-static VkImageMemoryBarrier _skr_mip_barrier(const skr_tex_t* tex, uint32_t base_mip, uint32_t mip_count, VkImageLayout old_layout, VkImageLayout new_layout, VkAccessFlags src_access, VkAccessFlags dst_access) {
-	return (VkImageMemoryBarrier){
-		.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+static VkImageMemoryBarrier2 _skr_mip_barrier(const skr_tex_t* tex, uint32_t base_mip, uint32_t mip_count, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+	return (VkImageMemoryBarrier2){
+		.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+		.srcStageMask        = src_stage,
 		.srcAccessMask       = src_access,
+		.dstStageMask        = dst_stage,
 		.dstAccessMask       = dst_access,
 		.oldLayout           = old_layout,
 		.newLayout           = new_layout,
@@ -122,11 +124,12 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 	uint32_t       last  = (uint32_t)mip_levels - 1;
 
 	// The levels being overwritten share mip 0's source scope, so they also wait for earlier reads
-	VkImageMemoryBarrier begin[2] = {
-		_skr_mip_barrier(ref_tex, 0, 1,    entry,                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _skr_layout_access_flags(entry), VK_ACCESS_TRANSFER_READ_BIT),
-		_skr_mip_barrier(ref_tex, 1, last, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,                              VK_ACCESS_TRANSFER_WRITE_BIT),
+	VkPipelineStageFlags2 entry_stage = _skr_tex_src_stage(ref_tex, entry);
+	VkImageMemoryBarrier2 begin[2] = {
+		_skr_mip_barrier(ref_tex, 0, 1,    entry,                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, entry_stage, _skr_layout_src_access(entry), VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
+		_skr_mip_barrier(ref_tex, 1, last, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, entry_stage, 0,                             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
 	};
-	vkCmdPipelineBarrier(ctx.cmd, _skr_tex_src_stage(ref_tex, entry), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, begin);
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = begin });
 
 	int32_t mip_width  = ref_tex->size.x;
 	int32_t mip_height = ref_tex->size.y;
@@ -148,8 +151,10 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 			1, &blit, filter_mode);
 
 		if (i < last) {
-			VkImageMemoryBarrier to_src = _skr_mip_barrier(ref_tex, i, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-			vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
+			VkImageMemoryBarrier2 to_src = _skr_mip_barrier(ref_tex, i, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+			_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_src });
 		}
 		mip_width  = next_width;
 		mip_height = next_height;
@@ -157,14 +162,14 @@ static void _skr_tex_generate_mips_blit(skr_tex_t* ref_tex, int32_t mip_levels, 
 	}
 
 	// The last level was only written, so it goes to rest straight from DST
-	VkPipelineStageFlags rest_stage;
-	VkAccessFlags        rest_access;
+	VkPipelineStageFlags2 rest_stage;
+	VkAccessFlags2        rest_access;
 	_skr_rest_scope(ref_tex->rest_layout, &rest_stage, &rest_access);
-	VkImageMemoryBarrier end[2] = {
-		_skr_mip_barrier(ref_tex, 0,    last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ref_tex->rest_layout, VK_ACCESS_TRANSFER_READ_BIT,  rest_access),
-		_skr_mip_barrier(ref_tex, last, 1,    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ref_tex->rest_layout, VK_ACCESS_TRANSFER_WRITE_BIT, rest_access),
+	VkImageMemoryBarrier2 end[2] = {
+		_skr_mip_barrier(ref_tex, 0,    last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ref_tex->rest_layout, VK_PIPELINE_STAGE_2_BLIT_BIT, 0,                              rest_stage, rest_access),
+		_skr_mip_barrier(ref_tex, last, 1,    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ref_tex->rest_layout, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, rest_stage, rest_access),
 	};
-	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, rest_stage, 0, 0, NULL, 0, NULL, 2, end);
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = end });
 
 	_skr_cmd_release(ctx.cmd);
 }
@@ -288,13 +293,10 @@ static VkPipeline _skr_mipgen_compute_pipeline_get(const skr_shader_t* shader, V
 	return result;
 }
 
-// Builds the per-mip parameter buffer both mipgen paths bind at aligned
-// offsets: one $Global block per destination mip, seeded with the material's
-// defaults. Staging never touches the shared material, so concurrent
-// generations are safe. Returns the aligned stride, 0 when the shader has no
-// parameters.
-static uint32_t _skr_mipgen_build_params(const skr_material_t* material, const skr_shader_t* shader, const skr_tex_t* ref_tex, int32_t mip_levels, skr_buffer_t* out_buffer) {
-	*out_buffer = (skr_buffer_t){0};
+// Builds the per-mip parameter block directly in the thread's constant bump
+// ring: zero VkBuffer allocation, staging copy, or transfer barrier.
+static uint32_t _skr_mipgen_build_params(_skr_bump_ring_t* const_ring, const skr_material_t* material, const skr_shader_t* shader, const skr_tex_t* ref_tex, int32_t mip_levels, skr_bump_result_t* out_bump) {
+	*out_bump = (skr_bump_result_t){0};
 	if (material->param_buffer_size == 0) return 0;
 
 	// Align stride to minUniformBufferOffsetAlignment for descriptor offsets
@@ -320,7 +322,7 @@ static uint32_t _skr_mipgen_build_params(const skr_material_t* material, const s
 		_skr_shader_param_write(shader_meta, params, material->param_buffer_size, "mip_max",       sksc_shader_var_uint, 1, &mip_levels);
 	}
 
-	skr_buffer_create(all_params, num_mips, aligned_stride, skr_buffer_type_constant, skr_use_static, out_buffer);
+	*out_bump = _skr_bump_ring_write(const_ring, all_params, (uint32_t)(num_mips * aligned_stride));
 	_skr_free(all_params);
 	return aligned_stride;
 }
@@ -363,8 +365,8 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 	if (!ctx.cmd) return false;
 	VkImageLayout entry = _skr_tex_take_entry(ref_tex);
 
-	skr_buffer_t params_buffer;
-	uint32_t     aligned_stride = _skr_mipgen_build_params(material, shader, ref_tex, mip_levels, &params_buffer);
+	skr_bump_result_t params_bump;
+	uint32_t          aligned_stride = _skr_mipgen_build_params(ctx.const_ring, material, shader, ref_tex, mip_levels, &params_bump);
 
 	VkImageViewType src_view_type = VK_IMAGE_VIEW_TYPE_2D;
 	if      (ref_tex->flags & skr_tex_flags_cubemap) src_view_type = VK_IMAGE_VIEW_TYPE_CUBE;
@@ -376,31 +378,16 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 	// higher mips are fully overwritten, so whatever inconsistent layouts
 	// upstream passes left them in can discard through UNDEFINED.
 	{
-		VkImageMemoryBarrier to_general[2] = {
-			{
-				.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-				.srcAccessMask       = _skr_layout_access_flags(entry),
-				.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-				.oldLayout           = entry,
-				.newLayout           = VK_IMAGE_LAYOUT_GENERAL,
-				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.image               = ref_tex->image,
-				.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, ref_tex->layer_count },
-			},
-			{
-				.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-				.srcAccessMask       = 0,
-				.dstAccessMask       = VK_ACCESS_SHADER_WRITE_BIT,
-				.oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
-				.newLayout           = VK_IMAGE_LAYOUT_GENERAL,
-				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.image               = ref_tex->image,
-				.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 1, (uint32_t)(mip_levels - 1), 0, ref_tex->layer_count },
-			},
+		VkPipelineStageFlags2 entry_stage = _skr_tex_src_stage(ref_tex, entry);
+		VkImageMemoryBarrier2 to_general[2] = {
+			_skr_mip_barrier(ref_tex, 0, 1, entry, VK_IMAGE_LAYOUT_GENERAL,
+				entry_stage, _skr_layout_src_access(entry),
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+			_skr_mip_barrier(ref_tex, 1, (uint32_t)(mip_levels - 1), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+				entry_stage, 0,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
 		};
-		vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, to_general);
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = to_general });
 	}
 
 	vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -432,8 +419,8 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 
 		_skr_desc_writes_t desc;
 		_skr_desc_writes_begin(&desc, material->pipeline_material_idx);
-		if (skr_buffer_is_valid(&params_buffer))
-			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, params_buffer.buffer, params_buffer.uid, (mip - 1) * aligned_stride, material->param_buffer_size);
+		if (params_bump.buffer)
+			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, params_bump.buffer, params_bump.uid, params_bump.offset + (mip - 1) * aligned_stride, material->param_buffer_size);
 		// Both views are in GENERAL, not the texture's canonical sample layout
 		_skr_write_image(&desc, bind_source.slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ref_tex->sampler, src_view, _skr_uid_new(), VK_IMAGE_LAYOUT_GENERAL);
 		_skr_write_image(&desc, bind_dst.slot,    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          VK_NULL_HANDLE,   dst_view, _skr_uid_new(), VK_IMAGE_LAYOUT_GENERAL);
@@ -455,34 +442,30 @@ static bool _skr_tex_generate_mips_compute(VkDevice device, skr_tex_t* ref_tex, 
 		if (_skr_bind_descriptors(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _skr_shader_material_set(material->key.shader), material->bind_start, layout, desc_layout, &desc))
 			vkCmdDispatch(ctx.cmd, ((uint32_t)mip_dims.x + 7) / 8, ((uint32_t)mip_dims.y + 7) / 8, ref_tex->layer_count);
 
-		// Make this mip's writes visible: the next iteration samples it in
-		// compute, and the last mip goes straight to whatever samples the
-		// texture afterwards. GENERAL is already the canonical layout for
-		// compute-flagged textures, so no final transition follows.
-		bool last = mip + 1 >= mip_levels;
-		VkImageMemoryBarrier barrier = {
-			.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask       = VK_ACCESS_SHADER_WRITE_BIT,
-			.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout           = VK_IMAGE_LAYOUT_GENERAL,
-			.newLayout           = VK_IMAGE_LAYOUT_GENERAL,
-			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.image               = ref_tex->image,
-			.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)mip, 1, 0, ref_tex->layer_count },
-		};
-		vkCmdPipelineBarrier(ctx.cmd,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			last ? _SKR_SHADER_STAGES : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			0, 0, NULL, 0, NULL, 1, &barrier);
+		if (mip + 1 < mip_levels) {
+			VkImageMemoryBarrier2 barrier = _skr_mip_barrier(ref_tex, (uint32_t)mip, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier });
+		}
 	}
 
-	// The image is uniformly in GENERAL now. For compute-flagged textures
-	// that IS the canonical sample layout; for anything else this moves it.
-	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_GENERAL);
+	// Make all generated mips (1..N-1) visible to rest_stage and move the whole
+	// image back to rest_layout when it isn't GENERAL.
+	VkPipelineStageFlags2 rest_stage;
+	VkAccessFlags2        rest_access;
+	_skr_rest_scope(ref_tex->rest_layout, &rest_stage, &rest_access);
+	VkImageMemoryBarrier2 done[2];
+	uint32_t              done_ct = 0;
+	if (ref_tex->rest_layout != VK_IMAGE_LAYOUT_GENERAL) {
+		done[done_ct++] = _skr_mip_barrier(ref_tex, 0, 1, VK_IMAGE_LAYOUT_GENERAL, ref_tex->rest_layout,
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, rest_stage, rest_access);
+	}
+	done[done_ct++] = _skr_mip_barrier(ref_tex, 1, (uint32_t)(mip_levels - 1), VK_IMAGE_LAYOUT_GENERAL, ref_tex->rest_layout,
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, rest_stage, rest_access);
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = done_ct, .pImageMemoryBarriers = done });
 
 	_skr_cmd_release(ctx.cmd);
-	skr_buffer_destroy(&params_buffer);
 	return true;
 }
 
@@ -531,13 +514,14 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 	VkFormat format    = skr_tex_fmt_to_native(ref_tex->format);
 	uint32_t view_mask = ref_tex->layer_count > 1 ? (1u << ref_tex->layer_count) - 1 : 0;
 	skr_pipeline_renderpass_key_t rp_key = {
-		.color_format   = format,
-		.depth_format   = VK_FORMAT_UNDEFINED,
-		.resolve_format = VK_FORMAT_UNDEFINED,
-		.samples        = VK_SAMPLE_COUNT_1_BIT,
-		.depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		.color_load_op  = VK_ATTACHMENT_LOAD_OP_DONT_CARE,  // Full blit
-		.view_mask      = view_mask,
+		.color_format       = format,
+		.depth_format       = VK_FORMAT_UNDEFINED,
+		.resolve_format     = VK_FORMAT_UNDEFINED,
+		.samples            = VK_SAMPLE_COUNT_1_BIT,
+		.depth_store_op     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.color_load_op      = VK_ATTACHMENT_LOAD_OP_DONT_CARE,  // Full blit
+		.view_mask          = view_mask,
+		.final_color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 	};
 	int32_t renderpass_idx = _skr_pipeline_register_renderpass_unlocked(&rp_key);
 	int32_t vert_idx       = _skr_pipeline_register_vertformat_unlocked((skr_vert_type_t){0});
@@ -599,36 +583,19 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 		return;
 	}
 
-	// Pre-populate parameter buffers for all mip levels, one block per mip
-	// bound at aligned offsets.
-	skr_buffer_t params_buffer;
-	uint32_t     aligned_stride = _skr_mipgen_build_params(material, fragment_shader, ref_tex, mip_levels, &params_buffer);
+	skr_bump_result_t params_bump;
+	uint32_t          aligned_stride = _skr_mipgen_build_params(ctx.const_ring, material, fragment_shader, ref_tex, mip_levels, &params_bump);
 
-	VkImageLayout entry = _skr_tex_take_entry(ref_tex);
+	VkImageLayout         entry       = _skr_tex_take_entry(ref_tex);
+	VkPipelineStageFlags2 entry_stage = _skr_tex_src_stage(ref_tex, entry);
 
 	// Ensure ref_tex mip 0 is in SHADER_READ_ONLY so the first iteration can
-	// sample it, and that cross-submission writes are visible. Only touch mip 0
-	// per-mip: other mips may be in inconsistent layouts (e.g. after skr_renderer_blit
-	// which only transitions mip 0 via its render pass). We overwrite them later
-	// using UNDEFINED as the source layout, so their actual state doesn't matter.
-	{
-		// Scratch's intermediate mips live in SHADER_READ_ONLY_OPTIMAL (see the
-		// per-mip transition below), so we land ref_tex's mip 0 in the same
-		// layout for descriptor consistency, even if ref_tex's canonical sample
-		// layout is GENERAL (compute). The final transition at end-of-function
-		// moves the whole image to its canonical layout.
-		VkImageMemoryBarrier mip0_barrier = {
-			.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask       = _skr_layout_access_flags(entry),
-			.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout           = entry,
-			.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.image               = ref_tex->image,
-			.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, ref_tex->layer_count },
-		};
-		vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &mip0_barrier);
+	// sample it; higher mips are overwritten from UNDEFINED.
+	if (entry != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+		VkImageMemoryBarrier2 mip0_barrier = _skr_mip_barrier(ref_tex, 0, 1, entry, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			entry_stage, _skr_layout_src_access(entry),
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &mip0_barrier });
 	}
 
 	// Generate each mip level. Iteration 1 samples ref_tex mip 0 (source
@@ -669,8 +636,8 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 		// Build descriptor writes (shared across layers)
 		_skr_desc_writes_t desc;
 		_skr_desc_writes_begin(&desc, material->pipeline_material_idx);
-		if (skr_buffer_is_valid(&params_buffer))
-			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, params_buffer.buffer, params_buffer.uid, (mip - 1) * aligned_stride, material->param_buffer_size);
+		if (params_bump.buffer)
+			_skr_write_buffer(&desc, SKSC_SLOT_CONSTANT + SKR_BIND_MATERIAL, false, params_bump.buffer, params_bump.uid, params_bump.offset + (mip - 1) * aligned_stride, material->param_buffer_size);
 		// Both ref_tex mip 0 and scratch mips sit in SHADER_READ_ONLY_OPTIMAL
 		// during the mip loop, whatever ref_tex's canonical sample layout is.
 		_skr_write_image(&desc, bind_source.slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ref_tex->sampler, src_view, _skr_uid_new(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -751,27 +718,6 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 			if (bound) vkCmdDraw(ctx.cmd, 3, 1, 0, 0);  // Single instance, multiview broadcasts across layers
 			vkCmdEndRenderPass(ctx.cmd);
 		}
-
-		// Transition just the written mip to SHADER_READ so the next
-		// iteration can sample it.
-		VkImageMemoryBarrier barrier = {
-			.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-			.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.image               = direct ? ref_tex->image : scratch->image,
-			.subresourceRange    = {
-				.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-				.baseMipLevel   = direct ? (uint32_t)mip : (uint32_t)(mip - 1),
-				.levelCount     = 1,
-				.baseArrayLayer = 0,
-				.layerCount     = ref_tex->layer_count,
-			},
-		};
-		vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
 	}
 
 	// Copy scratch → ref_tex mips 1..N-1. Mip 0 of ref_tex was not touched during
@@ -779,39 +725,15 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 	// (scratch mip k ↔ ref_tex mip k+1). The direct path already wrote every
 	// mip in place and left them in SHADER_READ_ONLY.
 	if (!direct && mip_levels > 1) {
-		// Batch both layout transitions into one vkCmdPipelineBarrier:
-		//   scratch mips 0..N-2 (all of scratch): SHADER_READ → TRANSFER_SRC
-		//   ref_tex mips 1..N-1:                   UNDEFINED  → TRANSFER_DST (discard; overwriting)
-		// UNDEFINED as old layout lets us ignore any inconsistency from upstream
-		// render-pass transitions that touched only mip 0 (e.g. skr_renderer_blit).
-		VkImageMemoryBarrier barriers[2] = {
-			{
-				.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-				.srcAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-				.dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT,
-				.oldLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.image               = scratch->image,
-				.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, scratch->mip_levels, 0, scratch->layer_count },
-			},
-			{
-				.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-				.srcAccessMask       = 0,
-				.dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
-				.oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
-				.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-				.image               = ref_tex->image,
-				.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 1, (uint32_t)(mip_levels - 1), 0, ref_tex->layer_count },
-			},
+		VkImageMemoryBarrier2 barriers[2] = {
+			_skr_mip_barrier(scratch, 0, scratch->mip_levels, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
+			_skr_mip_barrier(ref_tex, 1, (uint32_t)(mip_levels - 1), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				entry_stage, 0,
+				VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
 		};
-		vkCmdPipelineBarrier(ctx.cmd,
-			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			0, 0, NULL, 0, NULL, 2, barriers);
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers });
 
 		// Build one copy region per mip. Scratch mipLevel k ↔ ref_tex mipLevel k+1.
 		VkImageCopy regions[18];
@@ -829,29 +751,28 @@ static void _skr_tex_generate_mips_render(VkDevice device, skr_tex_t* ref_tex, i
 			ref_tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			region_count, regions);
 
-		// Final: ref_tex mips 1..N-1 → SHADER_READ_ONLY. Mip 0 is already there.
-		VkImageMemoryBarrier final_barrier = {
-			.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
-			.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			.image               = ref_tex->image,
-			.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 1, (uint32_t)(mip_levels - 1), 0, ref_tex->layer_count },
-		};
-		vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES, 0, 0, NULL, 0, NULL, 1, &final_barrier);
+		// Land mips 1..N-1 straight at rest_layout, batching mip 0 when rest != SHADER_READ_ONLY
+		VkPipelineStageFlags2 rest_stage;
+		VkAccessFlags2        rest_access;
+		_skr_rest_scope(ref_tex->rest_layout, &rest_stage, &rest_access);
+		VkImageMemoryBarrier2 done[2];
+		uint32_t              done_ct = 0;
+		if (ref_tex->rest_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+			done[done_ct++] = _skr_mip_barrier(ref_tex, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ref_tex->rest_layout,
+				VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, rest_stage, rest_access);
+		}
+		done[done_ct++] = _skr_mip_barrier(ref_tex, 1, (uint32_t)(mip_levels - 1), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ref_tex->rest_layout,
+			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, rest_stage, rest_access);
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = done_ct, .pImageMemoryBarriers = done });
+	} else {
+		// Direct path left every mip in SHADER_READ_ONLY, which only differs from rest for compute textures
+		_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	}
-
-	// The whole image is in SHADER_READ_ONLY now, which only differs from rest for compute textures
-	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 	_skr_scratch_release(scratch);
 	_skr_cmd_release    (ctx.cmd);
 	_skr_pipeline_unlock();
 
 	// Destroy after unlocking - skr_material_destroy internally locks the pipeline mutex
-	skr_buffer_destroy(&params_buffer);
 	if (material == &temp_material) skr_material_destroy(&temp_material);
 }

@@ -645,8 +645,9 @@ static bool openxr_create_swapchain(void) {
 			.view           = VK_NULL_HANDLE,
 			.memory         = VK_NULL_HANDLE,
 			.format         = tex_format,
+			.flags          = skr_tex_flags_writeable,
 			.size           = { (int32_t)swapchain_info.width, (int32_t)swapchain_info.height, 1 },
-			.current_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+			.current_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 			.sampler        = { .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp },
 			.multisample    = 1,  // No MSAA - this is the resolve target
 			.array_layers   = xr_view_count,

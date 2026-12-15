@@ -97,16 +97,18 @@ skr_err_ _skr_ycbcr_create(
 static void _skr_transition_image_layout(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect_mask,
                                           uint32_t base_mip, uint32_t mip_count, uint32_t layer_count,
                                           VkImageLayout old_layout, VkImageLayout new_layout,
-                                          VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
-                                          VkAccessFlags src_access, VkAccessFlags dst_access) {
-	VkImageMemoryBarrier barrier = {
-		.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                          VkPipelineStageFlags2 src_stage, VkPipelineStageFlags2 dst_stage,
+                                          VkAccessFlags2 src_access, VkAccessFlags2 dst_access) {
+	VkImageMemoryBarrier2 barrier = {
+		.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+		.srcStageMask        = src_stage,
+		.srcAccessMask       = src_access,
+		.dstStageMask        = dst_stage,
+		.dstAccessMask       = dst_access,
 		.oldLayout           = old_layout,
 		.newLayout           = new_layout,
-		.srcAccessMask       = src_access,
-		.dstAccessMask       = dst_access,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		.image               = image,
 		.subresourceRange    = {
 			.aspectMask     = aspect_mask,
@@ -116,62 +118,50 @@ static void _skr_transition_image_layout(VkCommandBuffer cmd, VkImage image, VkI
 			.layerCount     = layer_count,
 		},
 	};
-
-	vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &barrier);
+	_skr_cmd_barrier(cmd, &(VkDependencyInfo){
+		.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.imageMemoryBarrierCount = 1,
+		.pImageMemoryBarriers    = &barrier,
+	});
 }
 
 // Helper: Convert layout to typical source stage flags
-static VkPipelineStageFlags _layout_to_src_stage(VkImageLayout layout) {
+static VkPipelineStageFlags2 _layout_to_src_stage(VkImageLayout layout) {
 	switch (layout) {
 		case VK_IMAGE_LAYOUT_UNDEFINED:
-			return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+			return VK_PIPELINE_STAGE_2_NONE;
 		case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
 		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-			return VK_PIPELINE_STAGE_TRANSFER_BIT;
+			return VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-			return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+			return VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-			return VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			return VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
 		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-			return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 		case VK_IMAGE_LAYOUT_GENERAL:
-			return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+			return _SKR_SHADER_STAGES;
 		case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
-			return VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+			return VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 		default:
-			return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			return VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 	}
 }
 
-// Helper: Convert layout to typical access flags
-VkAccessFlags _skr_layout_access_flags(VkImageLayout layout) {
+// Write accesses only: read accesses never need availability in srcAccessMask
+VkAccessFlags2 _skr_layout_src_access(VkImageLayout layout) {
 	switch (layout) {
-		case VK_IMAGE_LAYOUT_UNDEFINED:
-			return 0;
-		case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
-			return VK_ACCESS_TRANSFER_READ_BIT;
-		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-			return VK_ACCESS_TRANSFER_WRITE_BIT;
-		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-			return VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-			return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
-		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-			return VK_ACCESS_SHADER_READ_BIT;
-		case VK_IMAGE_LAYOUT_GENERAL:
-			return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-		case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
-			return 0;
-		default:
-			return 0;
+		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:             return VK_ACCESS_2_TRANSFER_WRITE_BIT;
+		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:         return VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: return VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		case VK_IMAGE_LAYOUT_GENERAL:                          return VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+		default:                                               return 0;
 	}
 }
 
 // UNDEFINED is free to leave unless something outside our queue timeline used
 // the image last, and may still be reading it.
-VkPipelineStageFlags _skr_tex_src_stage(const skr_tex_t* tex, VkImageLayout layout) {
+VkPipelineStageFlags2 _skr_tex_src_stage(const skr_tex_t* tex, VkImageLayout layout) {
 	if (tex->external_prior_use && layout == VK_IMAGE_LAYOUT_UNDEFINED)
 		return _SKR_ACQUIRE_WAIT_STAGE;
 	return _layout_to_src_stage(layout);
@@ -210,14 +200,36 @@ VkImageLayout _skr_tex_attachment_layout(const skr_tex_t* tex) {
 		: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 
+VkImageMemoryBarrier2 _skr_tex_barrier_info(const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+	return (VkImageMemoryBarrier2){
+		.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+		.srcStageMask        = src_stage,
+		.srcAccessMask       = src_access,
+		.dstStageMask        = dst_stage,
+		.dstAccessMask       = dst_access,
+		.oldLayout           = old_layout,
+		.newLayout           = new_layout,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image               = tex->image,
+		.subresourceRange    = {
+			.aspectMask     = tex->aspect_mask,
+			.baseMipLevel   = 0,
+			.levelCount     = tex->mip_levels,
+			.baseArrayLayer = 0,
+			.layerCount     = tex->layer_count,
+		},
+	};
+}
+
 // Whole image, old → new. The source scope comes from old: whatever last used
 // the image in that layout.
-void _skr_tex_layout_barrier(VkCommandBuffer cmd, const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+void _skr_tex_layout_barrier(VkCommandBuffer cmd, const skr_tex_t* tex, VkImageLayout old_layout, VkImageLayout new_layout, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
 	_skr_transition_image_layout(cmd, tex->image, tex->aspect_mask,
 		0, tex->mip_levels, tex->layer_count,
 		old_layout, new_layout,
 		_skr_tex_src_stage(tex, old_layout), dst_stage,
-		_skr_layout_access_flags(old_layout), dst_access);
+		_skr_layout_src_access(old_layout), dst_access);
 }
 
 // The layout an operation finds the image in: at rest, unless nothing has touched it yet
@@ -227,19 +239,19 @@ VkImageLayout _skr_tex_take_entry(skr_tex_t* ref_tex) {
 	return entry;
 }
 
-void _skr_tex_from_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+void _skr_tex_from_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout new_layout, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
 	_skr_tex_layout_barrier(cmd, ref_tex, _skr_tex_take_entry(ref_tex), new_layout, dst_stage, dst_access);
 }
 
 // Whatever uses an image at rest, which a barrier back to rest has to reach
-void _skr_rest_scope(VkImageLayout rest, VkPipelineStageFlags* out_stage, VkAccessFlags* out_access) {
-	VkPipelineStageFlags stage  = _SKR_SHADER_STAGES;
-	VkAccessFlags        access = VK_ACCESS_SHADER_READ_BIT;
+void _skr_rest_scope(VkImageLayout rest, VkPipelineStageFlags2* out_stage, VkAccessFlags2* out_access) {
+	VkPipelineStageFlags2 stage  = _SKR_SHADER_STAGES;
+	VkAccessFlags2        access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 	switch (rest) {
-	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:         stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;                                        access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;                 break;
-	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT; access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; break;
-	case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:                  stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;                                                 access = 0;                                                                                          break;
-	case VK_IMAGE_LAYOUT_GENERAL:                                                                                                                         access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;                                     break;
+	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:         stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;                                          access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;                 break;
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT; access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; break;
+	case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:                  stage = VK_PIPELINE_STAGE_2_NONE;                                                                 access = 0;                                                                                              break;
+	case VK_IMAGE_LAYOUT_GENERAL:                                                                                                                            access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT; break;
 	default: break;
 	}
 	*out_stage  = stage;
@@ -249,8 +261,8 @@ void _skr_rest_scope(VkImageLayout rest, VkPipelineStageFlags* out_stage, VkAcce
 // Ends an operation by putting the image back where every other operation expects it
 void _skr_tex_to_rest(VkCommandBuffer cmd, skr_tex_t* ref_tex, VkImageLayout old_layout) {
 	if (old_layout == ref_tex->rest_layout) return;
-	VkPipelineStageFlags stage;
-	VkAccessFlags        access;
+	VkPipelineStageFlags2 stage;
+	VkAccessFlags2        access;
 	_skr_rest_scope(ref_tex->rest_layout, &stage, &access);
 	_skr_tex_layout_barrier(cmd, ref_tex, old_layout, ref_tex->rest_layout, stage, access);
 	ref_tex->needs_init = false;
@@ -263,7 +275,7 @@ void _skr_tex_init(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
 
 // Every mip and layer, left in TRANSFER_DST for the caller's next transition
 static void _skr_tex_zero(VkCommandBuffer cmd, skr_tex_t* ref_tex) {
-	_skr_tex_from_rest(cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	_skr_tex_from_rest(cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 	VkImageSubresourceRange range = {
 		.aspectMask = ref_tex->aspect_mask,
 		.levelCount = VK_REMAINING_MIP_LEVELS,
@@ -373,13 +385,21 @@ static skr_err_ _skr_tex_upload_data(skr_tex_t* ref_tex, const skr_tex_data_t* d
 
 	// Transition to TRANSFER_DST
 	_skr_tex_from_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
 	// Copy all regions
 	vkCmdCopyBufferToImage(ctx.cmd, staging.buffer, ref_tex->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, data->mip_count, regions);
 
-	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	if (ref_tex->rest_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+		VkPipelineStageFlags2 rest_stage;
+		VkAccessFlags2        rest_access;
+		_skr_rest_scope(ref_tex->rest_layout, &rest_stage, &rest_access);
+		VkImageMemoryBarrier2 done = _skr_tex_barrier_info(ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ref_tex->rest_layout,
+			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, rest_stage, rest_access);
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &done });
+		ref_tex->needs_init = false;
+	}
 
 	_skr_staging_retire(staging);
 	_skr_cmd_release(ctx.cmd);
@@ -557,8 +577,8 @@ static skr_err_ _skr_tex_create_yuv(skr_tex_fmt_ format, skr_tex_sampler_t sampl
 			_skr_transition_image_layout(ctx.cmd, out_tex->image, VK_IMAGE_ASPECT_COLOR_BIT,
 				0, 1, 1,
 				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-				0, VK_ACCESS_TRANSFER_WRITE_BIT);
+				VK_PIPELINE_STAGE_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT,
+				0, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
 			// Per-plane copy regions
 			VkDeviceSize buffer_offset = 0;
@@ -586,8 +606,8 @@ static skr_err_ _skr_tex_create_yuv(skr_tex_fmt_ format, skr_tex_sampler_t sampl
 			_skr_transition_image_layout(ctx.cmd, out_tex->image, VK_IMAGE_ASPECT_COLOR_BIT,
 				0, 1, 1,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_TRANSFER_BIT, _SKR_SHADER_STAGES,
-				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+				VK_PIPELINE_STAGE_2_COPY_BIT, _SKR_SHADER_STAGES,
+				VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
 			out_tex->needs_init = false;
 
@@ -1130,24 +1150,43 @@ skr_err_ skr_tex_set_buffer(skr_tex_t* ref_tex, const skr_buffer_t* buffer, uint
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
-	// Barrier: compute shader writes → transfer reads
-	VkMemoryBarrier barrier = {
-		.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-		.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+	// Batch source buffer write → copy read with target image → TRANSFER_DST
+	VkImageLayout entry = _skr_tex_take_entry(ref_tex);
+	VkBufferMemoryBarrier2 buf_barrier = {
+		.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+		.srcStageMask        = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+		.srcAccessMask       = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		.dstStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT,
+		.dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.buffer              = buffer->buffer,
+		.offset              = 0,
+		.size                = buffer->size,
 	};
-	vkCmdPipelineBarrier(ctx.cmd,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		VK_PIPELINE_STAGE_TRANSFER_BIT,
-		0, 1, &barrier, 0, NULL, 0, NULL);
-
-	_skr_tex_from_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	VkImageMemoryBarrier2 img_barrier = _skr_tex_barrier_info(ref_tex, entry, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		_skr_tex_src_stage(ref_tex, entry), _skr_layout_src_access(entry),
+		VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+		.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.bufferMemoryBarrierCount = 1,
+		.pBufferMemoryBarriers    = &buf_barrier,
+		.imageMemoryBarrierCount  = 1,
+		.pImageMemoryBarriers     = &img_barrier,
+	});
 
 	vkCmdCopyBufferToImage(ctx.cmd, buffer->buffer, ref_tex->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mip_count, regions);
 
-	_skr_tex_to_rest(ctx.cmd, ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	if (ref_tex->rest_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+		VkPipelineStageFlags2 rest_stage;
+		VkAccessFlags2        rest_access;
+		_skr_rest_scope(ref_tex->rest_layout, &rest_stage, &rest_access);
+		VkImageMemoryBarrier2 done = _skr_tex_barrier_info(ref_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ref_tex->rest_layout,
+			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, rest_stage, rest_access);
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &done });
+		ref_tex->needs_init = false;
+	}
 
 	_skr_cmd_release(ctx.cmd);
 	_skr_free(regions);
@@ -1274,11 +1313,22 @@ skr_err_ skr_tex_copy(const skr_tex_t* src, skr_tex_t* dst,
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
-	// Transition source to TRANSFER_SRC_OPTIMAL
-	_skr_tex_from_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-
-	// Transition destination to TRANSFER_DST_OPTIMAL
-	_skr_tex_from_rest(ctx.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	VkPipelineStageFlags2 op_stage  = is_resolve ? VK_PIPELINE_STAGE_2_RESOLVE_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
+	VkImageLayout         src_entry = _skr_tex_take_entry((skr_tex_t*)src);
+	VkImageLayout         dst_entry = _skr_tex_take_entry(dst);
+	VkImageMemoryBarrier2 pre[2] = {
+		_skr_tex_barrier_info(src, src_entry, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			_skr_tex_src_stage(src, src_entry), _skr_layout_src_access(src_entry),
+			op_stage, VK_ACCESS_2_TRANSFER_READ_BIT),
+		_skr_tex_barrier_info(dst, dst_entry, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			_skr_tex_src_stage(dst, dst_entry), _skr_layout_src_access(dst_entry),
+			op_stage, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+	};
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+		.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.imageMemoryBarrierCount = 2,
+		.pImageMemoryBarriers    = pre,
+	});
 
 	if (is_resolve) {
 		// MSAA resolve
@@ -1330,9 +1380,25 @@ skr_err_ skr_tex_copy(const skr_tex_t* src, skr_tex_t* dst,
 			1, &copy_region);
 	}
 
-	// Transition both back to shader-readable layouts
-	_skr_tex_to_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	_skr_tex_to_rest(ctx.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	VkImageMemoryBarrier2 post[2];
+	uint32_t              post_ct = 0;
+	if (src->rest_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+		VkPipelineStageFlags2 s; VkAccessFlags2 a;
+		_skr_rest_scope(src->rest_layout, &s, &a);
+		post[post_ct++] = _skr_tex_barrier_info(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src->rest_layout, op_stage, 0, s, a);
+	}
+	if (dst->rest_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+		VkPipelineStageFlags2 s; VkAccessFlags2 a;
+		_skr_rest_scope(dst->rest_layout, &s, &a);
+		post[post_ct++] = _skr_tex_barrier_info(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst->rest_layout, op_stage, VK_ACCESS_2_TRANSFER_WRITE_BIT, s, a);
+	}
+	if (post_ct > 0) {
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+			.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+			.imageMemoryBarrierCount = post_ct,
+			.pImageMemoryBarriers    = post,
+		});
+	}
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -1361,11 +1427,22 @@ skr_err_ skr_tex_create_copy(const skr_tex_t* src, skr_tex_fmt_ format, skr_tex_
 
 	_skr_cmd_ctx_t ctx = _skr_cmd_acquire();
 
-	// Transition source to TRANSFER_SRC_OPTIMAL
-	_skr_tex_from_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-
-	// Transition destination to TRANSFER_DST_OPTIMAL
-	_skr_tex_from_rest(ctx.cmd, out_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	VkPipelineStageFlags2 op_stage  = is_resolve ? VK_PIPELINE_STAGE_2_RESOLVE_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
+	VkImageLayout         src_entry = _skr_tex_take_entry((skr_tex_t*)src);
+	VkImageLayout         dst_entry = _skr_tex_take_entry(out_tex);
+	VkImageMemoryBarrier2 pre[2] = {
+		_skr_tex_barrier_info(src, src_entry, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			_skr_tex_src_stage(src, src_entry), _skr_layout_src_access(src_entry),
+			op_stage, VK_ACCESS_2_TRANSFER_READ_BIT),
+		_skr_tex_barrier_info(out_tex, dst_entry, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			_skr_tex_src_stage(out_tex, dst_entry), _skr_layout_src_access(dst_entry),
+			op_stage, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+	};
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+		.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.imageMemoryBarrierCount = 2,
+		.pImageMemoryBarriers    = pre,
+	});
 
 	// For MSAA resolve, we can only resolve mip 0 (MSAA textures typically have 1 mip)
 	uint32_t mip_count = is_resolve ? 1 : src->mip_levels;
@@ -1424,9 +1501,25 @@ skr_err_ skr_tex_create_copy(const skr_tex_t* src, skr_tex_fmt_ format, skr_tex_
 		}
 	}
 
-	// Transition both back to shader-readable layouts
-	_skr_tex_to_rest(ctx.cmd, (skr_tex_t*)src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	_skr_tex_to_rest(ctx.cmd, out_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	VkImageMemoryBarrier2 post[2];
+	uint32_t              post_ct = 0;
+	if (src->rest_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+		VkPipelineStageFlags2 s; VkAccessFlags2 a;
+		_skr_rest_scope(src->rest_layout, &s, &a);
+		post[post_ct++] = _skr_tex_barrier_info(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src->rest_layout, op_stage, 0, s, a);
+	}
+	if (out_tex->rest_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+		VkPipelineStageFlags2 s; VkAccessFlags2 a;
+		_skr_rest_scope(out_tex->rest_layout, &s, &a);
+		post[post_ct++] = _skr_tex_barrier_info(out_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, out_tex->rest_layout, op_stage, VK_ACCESS_2_TRANSFER_WRITE_BIT, s, a);
+	}
+	if (post_ct > 0) {
+		_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+			.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+			.imageMemoryBarrierCount = post_ct,
+			.pImageMemoryBarriers    = post,
+		});
+	}
 
 	_skr_cmd_release(ctx.cmd);
 
@@ -1498,7 +1591,7 @@ skr_err_ skr_tex_readback(const skr_tex_t* tex, uint32_t mip_level, uint32_t arr
 
 	// Transition texture to TRANSFER_SRC_OPTIMAL
 	_skr_tex_from_rest(ctx.cmd, (skr_tex_t*)tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 
 	// Copy image to buffer
 	VkBufferImageCopy copy_region = {
@@ -1517,11 +1610,25 @@ skr_err_ skr_tex_readback(const skr_tex_t* tex, uint32_t mip_level, uint32_t arr
 
 	vkCmdCopyImageToBuffer(ctx.cmd, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging_buffer, 1, &copy_region);
 
-	VkBufferMemoryBarrier host_barrier = _skr_readback_host_barrier(staging_buffer, data_size);
-	vkCmdPipelineBarrier(ctx.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host_barrier, 0, NULL);
-
-	// Transition texture back to shader-readable
-	_skr_tex_to_rest(ctx.cmd, (skr_tex_t*)tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	// Batch staging host-read visibility with restoring the image to rest
+	VkBufferMemoryBarrier2 host_barrier = _skr_readback_host_barrier(staging_buffer, data_size);
+	VkImageMemoryBarrier2  img_barrier;
+	uint32_t               img_ct = 0;
+	if (tex->rest_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+		VkPipelineStageFlags2 rest_stage;
+		VkAccessFlags2        rest_access;
+		_skr_rest_scope(tex->rest_layout, &rest_stage, &rest_access);
+		img_barrier = _skr_tex_barrier_info(tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex->rest_layout,
+			VK_PIPELINE_STAGE_2_COPY_BIT, 0, rest_stage, rest_access);
+		img_ct = 1;
+	}
+	_skr_cmd_barrier(ctx.cmd, &(VkDependencyInfo){
+		.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.bufferMemoryBarrierCount = 1,
+		.pBufferMemoryBarriers    = &host_barrier,
+		.imageMemoryBarrierCount  = img_ct,
+		.pImageMemoryBarriers     = img_ct ? &img_barrier : NULL,
+	});
 
 	// Get future before releasing command buffer
 	skr_future_t future = skr_future_get();

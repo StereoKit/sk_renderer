@@ -451,10 +451,11 @@ static bool _skr_compute_record(const skr_compute_t* compute, const skr_material
 
 	if (split) _skr_cmd_bind_shared_set(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _skr_vk.shared_dummy_set);
 	if (_skr_bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _skr_shader_material_set(compute->shader), compute->bind_start, compute->layout, compute->descriptor_layout, &desc)) {
-		_skr_cmd_flush_writes(cmd, _SKR_FLUSH_FOR_COMPUTE_STAGES, _SKR_FLUSH_FOR_COMPUTE_ACCESS);
-		if (opt_indirect) vkCmdDispatchIndirect(cmd, opt_indirect->buffer, 0);
+		VkBuffer indirect_buf = opt_indirect ? opt_indirect->buffer : VK_NULL_HANDLE;
+		_skr_cmd_flush_for_compute(cmd, &desc, indirect_buf);
+		if (opt_indirect) vkCmdDispatchIndirect(cmd, indirect_buf, 0);
 		else              vkCmdDispatch        (cmd, x, y, z);
-		_skr_cmd_note_writes(_skr_write_compute);
+		_skr_cmd_note_compute_dispatch(&desc, indirect_buf);
 	}
 
 	_skr_cmd_release(cmd);
