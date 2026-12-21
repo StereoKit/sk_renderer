@@ -12,8 +12,6 @@
 #include <math.h>
 #include <stdlib.h>
 
-static inline int64_t _abs64(int64_t v) { return v < 0 ? -v : v; }
-
 // Geometry sums that corrupt positions can push past 64 bits wrap instead
 static inline int64_t _wadd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t _wsub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
@@ -76,7 +74,7 @@ static inline int64_t _oct_mod(int64_t x, int64_t center, int64_t quant) {
 // bottom left quadrant of the inner diamond
 static void _oct_apply(int32_t center, int32_t quant, const int32_t* pred_in, int32_t* ref_values) {
 	_draco_st_t pred       = { (int64_t)pred_in[0] - center, (int64_t)pred_in[1] - center };
-	bool        in_diamond = _abs64(pred.s) + _abs64(pred.t) <= center;
+	bool        in_diamond = _wabs(pred.s) + _wabs(pred.t) <= center;
 	if (!in_diamond) pred = _oct_invert_diamond(pred, center);
 
 	// Zero turns exactly when it's already in the bottom left
