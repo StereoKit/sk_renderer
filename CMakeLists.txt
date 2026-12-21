@@ -45,6 +45,7 @@ include(skr_warnings)
 option(SKR_BUILD_SKSHADERC "Build skshaderc shader compiler" ON)
 option(SKR_BUILD_KTX2 "Build the sk_ktx2 KTX2/Basis Universal transcoder" ON)
 option(SKR_BUILD_TEXENC "Build the sk_texenc GPU texture compressor" ON)
+option(SKR_BUILD_DRACO "Build the sk_draco Draco mesh decoder" ON)
 option(SKR_BUILD_EXAMPLES "Build sk_renderer example application" ON)
 option(SKR_BUILD_XR_EXAMPLE "Build OpenXR example application (Linux/Windows only)" OFF)
 option(SKR_BUILD_TESTS "Build host unit tests (no GPU), run with ctest" OFF)
@@ -118,6 +119,15 @@ endif()
 # StereoKit can link it directly and its conformance runner works headless.
 if(SKR_BUILD_KTX2)
 	add_subdirectory(sk_ktx2)
+endif()
+
+###############################################################################
+# sk_draco mesh decoder
+###############################################################################
+
+# Like sk_ktx2, pure C11 and independent of sk_renderer, for StereoKit's glTF loader.
+if(SKR_BUILD_DRACO)
+	add_subdirectory(sk_draco)
 endif()
 
 ###############################################################################
