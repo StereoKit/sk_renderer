@@ -319,11 +319,20 @@ typedef struct {
 	uint64_t              uid; // see _skr_uid_new
 } _skr_desc_layout_t;
 
+// One set of spec constant values for a compute
+typedef struct skr_compute_pipeline_t {
+	struct skr_compute_pipeline_t* next;
+	uint32_t                       spec_values[SKR_MAX_SPEC_CONSTANTS];
+	VkPipeline                     pipeline;
+	uint32_t                       last_used; // Frame when another pipeline took its place at the front
+} skr_compute_pipeline_t;
+
 typedef struct skr_compute_t {
 	const skr_shader_t*    shader;  // Reference to shader (not owned)
 	VkPipelineLayout       layout;
 	_skr_desc_layout_t     descriptor_layout;
-	VkPipeline             pipeline;
+	skr_compute_pipeline_t*       pipelines; // Most recently used first
+	const skr_compute_pipeline_t* pipeline;  // The one execute uses
 
 	int32_t                bind_start;  // Index into the bind pool, shared with materials
 	uint32_t               bind_count;

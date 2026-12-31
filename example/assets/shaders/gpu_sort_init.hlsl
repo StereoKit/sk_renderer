@@ -12,10 +12,6 @@
 #define SHOULD_ASCEND
 #define SORT_PAIRS
 
-// Additional uniforms for init pass
-uint   e_initPass;      // 0 = clear histogram, 1 = compute depths
-float3 e_camPos;        // Camera position for depth calculation
-
 // Packed Gaussian splat structure (must match C side)
 struct GaussianSplatPacked {
     float  pos_x, pos_y, pos_z;
@@ -31,6 +27,11 @@ StructuredBuffer<GaussianSplatPacked> splats : register(t0);
 
 // Include core sort definitions (for buffer declarations)
 #include "gpu_sort_common.hlsli"
+
+// Additional uniforms for init pass. These follow the common ones, so all the
+// kernels can read the same params struct.
+uint   e_initPass;      // 0 = clear histogram, 1 = compute depths, 2 = prefix sum
+float3 e_camPos;        // Camera position for depth calculation
 
 // Convert float to sortable uint (Herf's radix tricks)
 // Handles negative numbers correctly for sorting

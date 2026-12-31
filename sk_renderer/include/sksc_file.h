@@ -103,7 +103,7 @@ typedef enum {
 // exactly to load — .sks files carry no back-compat by policy; recompile
 // shaders when this bumps. SMOL-V stage blobs carry no version of their own, so
 // a change to that encoding bumps this too (smolv.h).
-#define SKSC_FILE_VERSION 13
+#define SKSC_FILE_VERSION 14
 
 // WGSL stages replace the SPIR-V ViewIndex builtin with a system-owned spec
 // constant named sk_view_index (default 0) using this reserved constant id —
@@ -380,6 +380,7 @@ typedef struct {
 	// //--apron: requested VkRenderPassTileShadingCreateInfoQCOM::tileApronSize
 	// (width, height) for VK_QCOM_tile_shading passes; (0, 0) = no apron
 	uint32_t                    tile_apron[2];
+	uint32_t                    group_items[3]; // //--group_items: items one thread group covers, (0, 0, 0) = not declared. skr_compute counts are always groups
 	// Required device features (sksc_feature_bit_ indexes), derived from the
 	// SPIR-V's capability/extension declarations; check before pipeline
 	// creation. The second word is reserved growth room, always written.

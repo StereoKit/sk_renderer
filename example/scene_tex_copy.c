@@ -66,7 +66,8 @@ typedef struct {
 	// Buffer readback: compute fills a storage buffer, we read it back and
 	// verify the pattern byte-for-byte on both backends
 	skr_shader_t          fill_shader;
-	skr_compute_t         fill_compute;
+	skr_compute_t         fill_compute; // Shared by every check that fills a buffer
+	skr_bind_t            fill_bind;
 	skr_buffer_t          fill_buffer;
 	skr_buffer_readback_t buffer_readback;
 	bool                  buffer_readback_pending;
@@ -94,16 +95,62 @@ typedef struct {
 
 	// The fill again, into a readback buffer that's peeked in place, and into
 	// an exported one read through its DMA-BUF as another process would
-	skr_compute_t         peek_compute;
 	skr_buffer_t          peek_buffer;
-	skr_compute_t         export_compute;
 	skr_buffer_t          export_buffer;
 	skr_future_t          peek_future;
 	bool                  peek_pending;
 	bool                  peek_done;
 
+	// Pipeline cache: each dispatch fills its slice with its own seed. Later
+	// rounds come back to seeds the compute has evicted since
+	skr_buffer_t          pipe_buffer;
+	skr_buffer_readback_t pipe_readback;
+	bool                  pipe_pending;
+	uint32_t              pipe_rounds;
+	uint32_t              pipe_failures;
+
+	// Indirect dispatch: passes ping-pong two buffers, each reading its group
+	// count from its own offset in args that a dispatch wrote just before
+	skr_shader_t          step_shader;
+	skr_compute_t         step_compute;
+	skr_bind_t            step_bind_input;
+	skr_bind_t            step_bind_output;
+	skr_buffer_t          step_data[2];
+	skr_buffer_t          step_counts;      // Every batch's group counts, copied into step_args
+	skr_buffer_t          step_args;
+	skr_buffer_t          step_not_storage; // Valid counts in a buffer type that can't be args
+	skr_buffer_readback_t step_readback[2];
+	bool                  step_pending;
+	uint32_t              step_rounds;
+	uint32_t              step_failures;
+
 	float time;
 } scene_tex_copy_t;
+
+#define PIPE_SETS   8   // dispatches per round
+#define PIPE_SLICE  64  // uints each one writes, a single thread group
+#define PIPE_SEEDS  64  // well over the 16 pipelines a compute keeps
+#define PIPE_ROUNDS 16  // two passes over the seeds
+
+// Matches the loose uniforms in buffer_fill.hlsl
+typedef struct {
+	uint32_t count;
+	uint32_t start;
+} fill_params_t;
+
+#define STEP_ROUNDS  16
+#define STEP_BATCHES 2   // times a round rewrites the args and runs every pass
+#define STEP_PASSES  4   // even, so each batch starts from step_data[0]
+#define STEP_GROUP   4   // [numthreads] in buffer_step.hlsl
+#define STEP_COUNT   64  // uints in each data buffer
+#define STEP_ARGS    (STEP_PASSES * 3)
+
+// Matches the loose uniforms in buffer_step.hlsl
+typedef struct {
+	uint32_t count;
+	uint32_t start;
+	uint32_t add;
+} step_params_t;
 
 #define RENAME_SETS 8  // twice the old fixed ring, so a reused slot shows up in one frame
 typedef struct {
@@ -112,10 +159,117 @@ typedef struct {
 	uint32_t _pad[2];
 } rename_params_t;
 
-static bool _fill_matches(const uint32_t* values) {
-	for (uint32_t i = 0; i < FILL_COUNT; i++)
-		if (values[i] != i * 2654435761u + 42u) return false;
+static bool _fill_matches(const uint32_t* values, uint32_t count, uint32_t seed) {
+	for (uint32_t i = 0; i < count; i++)
+		if (values[i] != i * 2654435761u + seed) return false;
 	return true;
+}
+
+static void _fill_dispatch(const scene_tex_copy_t* scene, skr_buffer_t* buffer) {
+	skr_compute_bind_t bind   = { .bind = scene->fill_bind, .buffer = buffer };
+	fill_params_t      params = { .count = FILL_COUNT };
+	skr_compute_dispatch(&scene->fill_compute, NULL, &bind, 1, false, &params, sizeof(params), (FILL_COUNT + 63) / 64, 1, 1); // 64 = [numthreads] in buffer_fill.hlsl
+}
+
+static uint32_t _pipe_seed(uint32_t round, uint32_t set) {
+	return (round * PIPE_SETS + set) % PIPE_SEEDS;
+}
+
+// Odd sets leave the buffer unbound, so it comes from the named global
+static void _pipe_dispatch_round(scene_tex_copy_t* scene) {
+	skr_compute_bind_t bind = { .bind = scene->fill_bind, .buffer = &scene->pipe_buffer };
+
+	skr_renderer_set_global_buffer("output", &scene->pipe_buffer);
+	for (uint32_t i = 0; i < PIPE_SETS; i++) {
+		skr_spec_constant_t           seed     = { .name = "FILL_SEED", .value = _pipe_seed(scene->pipe_rounds, i) };
+		const skr_compute_pipeline_t* pipeline = skr_compute_get_pipeline(&scene->fill_compute, (skr_compute_info_t){ .spec_constants = &seed, .spec_constant_count = 1 });
+		fill_params_t                 params   = { .count = PIPE_SLICE, .start = i * PIPE_SLICE };
+		bool                          global   = i % 2 == 1;
+		skr_compute_dispatch(&scene->fill_compute, pipeline, &bind, global ? 0 : 1, global, &params, sizeof(params), 1, 1, 1);
+	}
+	skr_renderer_set_global_buffer("output", NULL);
+}
+
+// 0 to 16 groups, where 16 covers all of STEP_COUNT
+static uint32_t _step_groups(uint32_t round, uint32_t batch, uint32_t pass) {
+	return (round * 7 + batch * 5 + pass * 3) % (STEP_COUNT / STEP_GROUP + 1);
+}
+
+static uint32_t _step_add(uint32_t round, uint32_t batch, uint32_t pass) {
+	return round * 1000 + batch * 100 + pass + 1;
+}
+
+static const skr_compute_pipeline_t* _step_pipeline(skr_compute_t* ref_compute, uint32_t mul) {
+	skr_spec_constant_t constant = { .name = "STEP_MUL", .value = mul };
+	return skr_compute_get_pipeline(ref_compute, (skr_compute_info_t){ .spec_constants = &constant, .spec_constant_count = 1 });
+}
+
+// Each of these logs an error and does nothing, a dispatch that runs breaks the round's values
+static void _step_dispatch_invalid(const scene_tex_copy_t* scene, const skr_compute_bind_t* binds) {
+	const step_params_t params = { .count = STEP_COUNT, .add = 0xBAD };
+	const skr_buffer_t  empty  = {0};
+	const struct { const skr_buffer_t* args; uint32_t offset; } invalid[] = {
+		{ NULL,                     0 },
+		{ &empty,                   0 },
+		{ &scene->step_not_storage, 0 },
+		{ &scene->step_args,        2 },
+		{ &scene->step_args,        (STEP_ARGS - 2) * sizeof(uint32_t) },
+		{ &scene->step_args,        UINT32_MAX - 3 },
+#ifdef SKR_WEBGPU
+		{ binds[1].buffer,          0 },
+#endif
+	};
+	uint32_t count = sizeof(invalid) / sizeof(invalid[0]);
+	su_log(su_log_info, "scene_tex_copy: indirect dispatch: %u invalid args, expect an error for each", count);
+	for (uint32_t i = 0; i < count; i++)
+		skr_compute_dispatch_indirect(&scene->step_compute, NULL, binds, 2, false, &params, sizeof(params), invalid[i].args, invalid[i].offset);
+}
+
+static void _step_dispatch_round(scene_tex_copy_t* scene) {
+	const skr_compute_pipeline_t* fill  = _step_pipeline(&scene->step_compute, 0);
+	const skr_compute_pipeline_t* copy  = _step_pipeline(&scene->step_compute, 1);
+	const skr_compute_pipeline_t* mul_5 = _step_pipeline(&scene->step_compute, 5);
+	uint32_t                      round = scene->step_rounds;
+
+	for (uint32_t i = 0; i < 2; i++) {
+		skr_compute_bind_t binds[] = {
+			{ .bind = scene->step_bind_input,  .buffer = &scene->step_counts  },
+			{ .bind = scene->step_bind_output, .buffer = &scene->step_data[i] }};
+		step_params_t params = { .count = STEP_COUNT, .add = round + i };
+		skr_compute_dispatch(&scene->step_compute, fill, binds, 2, false, &params, sizeof(params), STEP_COUNT / STEP_GROUP, 1, 1);
+	}
+
+	for (uint32_t batch = 0; batch < STEP_BATCHES; batch++) {
+		skr_compute_bind_t arg_binds[] = {
+			{ .bind = scene->step_bind_input,  .buffer = &scene->step_counts },
+			{ .bind = scene->step_bind_output, .buffer = &scene->step_args   }};
+		step_params_t arg_params = { .count = STEP_ARGS, .start = (round * STEP_BATCHES + batch) * STEP_ARGS };
+		skr_compute_dispatch(&scene->step_compute, copy, arg_binds, 2, false, &arg_params, offsetof(step_params_t, add), STEP_ARGS / STEP_GROUP, 1, 1);
+
+		for (uint32_t pass = 0; pass < STEP_PASSES; pass++) {
+			skr_compute_bind_t binds[] = {
+				{ .bind = scene->step_bind_input,  .buffer = &scene->step_data[pass % 2]       },
+				{ .bind = scene->step_bind_output, .buffer = &scene->step_data[(pass + 1) % 2] }};
+			step_params_t params = { .count = STEP_COUNT, .add = _step_add(round, batch, pass) };
+			if (round == 0 && batch == 0 && pass == 0) _step_dispatch_invalid(scene, binds);
+			skr_compute_dispatch_indirect(&scene->step_compute, pass % 2 ? mul_5 : NULL, binds, 2, false, &params, sizeof(params), &scene->step_args, pass * 3 * sizeof(uint32_t));
+		}
+	}
+}
+
+// Runs the same round on the CPU to compare against
+static bool _step_matches(uint32_t round, const uint32_t* const values[2]) {
+	uint32_t expected[2][STEP_COUNT];
+	for (uint32_t i = 0; i < STEP_COUNT; i++) {
+		expected[0][i] = round;
+		expected[1][i] = round + 1;
+	}
+	for (uint32_t batch = 0; batch < STEP_BATCHES; batch++)
+		for (uint32_t pass = 0; pass < STEP_PASSES; pass++)
+			for (uint32_t i = 0; i < _step_groups(round, batch, pass) * STEP_GROUP; i++)
+				expected[(pass + 1) % 2][i] = expected[pass % 2][i] * (pass % 2 ? 5 : 3) + _step_add(round, batch, pass);
+	return memcmp(values[0], expected[0], sizeof(expected[0])) == 0
+	    && memcmp(values[1], expected[1], sizeof(expected[1])) == 0;
 }
 
 #ifdef DMA_BUF_CHECK
@@ -127,7 +281,7 @@ static bool _dma_buf_fill_matches(const skr_buffer_t* buffer) {
 	bool   ok     = false;
 	if (mapped != MAP_FAILED) {
 		ioctl(fd, DMA_BUF_IOCTL_SYNC, &(struct dma_buf_sync){ .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ });
-		ok = _fill_matches((const uint32_t*)mapped);
+		ok = _fill_matches((const uint32_t*)mapped, FILL_COUNT, 42);
 		ioctl(fd, DMA_BUF_IOCTL_SYNC, &(struct dma_buf_sync){ .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ });
 		munmap(mapped, size);
 	}
@@ -217,8 +371,9 @@ static scene_t* _scene_tex_copy_create(void) {
 	skr_buffer_create(NULL, FILL_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_write | skr_use_uninitialized, &scene->fill_buffer);
 	skr_buffer_set_name(&scene->fill_buffer, "fill_buffer");
 	skr_compute_create(&scene->fill_shader, (skr_compute_info_t){0}, &scene->fill_compute);
-	skr_compute_set_buffer(&scene->fill_compute, "output", &scene->fill_buffer);
-	skr_compute_set_param (&scene->fill_compute, "count", sksc_shader_var_uint, 1, &(uint32_t){FILL_COUNT});
+	scene->fill_bind = skr_compute_get_bind(&scene->fill_compute, "output");
+	skr_buffer_create(NULL, PIPE_SETS * PIPE_SLICE, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_write | skr_use_uninitialized, &scene->pipe_buffer);
+	skr_buffer_set_name(&scene->pipe_buffer, "pipe_buffer");
 
 	scene->rename_shader = su_shader_load("shaders/buffer_rename.hlsl.sks", "buffer_rename");
 	skr_buffer_create(&(rename_params_t){0}, 1, sizeof(rename_params_t), skr_buffer_type_constant, skr_use_dynamic, &scene->rename_params);
@@ -227,25 +382,31 @@ static scene_t* _scene_tex_copy_create(void) {
 	skr_compute_set_buffer(&scene->rename_compute, "RenameParams", &scene->rename_params);
 	skr_compute_set_buffer(&scene->rename_compute, "output",       &scene->rename_output);
 
+	uint32_t counts[STEP_ROUNDS * STEP_BATCHES * STEP_ARGS];
+	for (uint32_t i = 0; i < STEP_ROUNDS * STEP_BATCHES * STEP_PASSES; i++) {
+		counts[i * 3 + 0] = _step_groups(i / (STEP_BATCHES * STEP_PASSES), (i / STEP_PASSES) % STEP_BATCHES, i % STEP_PASSES);
+		counts[i * 3 + 1] = 1;
+		counts[i * 3 + 2] = 1;
+	}
+	scene->step_shader = su_shader_load("shaders/buffer_step.hlsl.sks", "buffer_step");
+	skr_compute_create(&scene->step_shader, (skr_compute_info_t){0}, &scene->step_compute);
+	scene->step_bind_input  = skr_compute_get_bind(&scene->step_compute, "input");
+	scene->step_bind_output = skr_compute_get_bind(&scene->step_compute, "output");
+	skr_buffer_create(counts, sizeof(counts) / sizeof(counts[0]), sizeof(uint32_t), skr_buffer_type_storage, skr_use_static, &scene->step_counts);
+	skr_buffer_create((uint32_t[3]){1, 1, 1}, 3, sizeof(uint32_t), skr_buffer_type_vertex, skr_use_static, &scene->step_not_storage);
+	skr_buffer_create(NULL, STEP_ARGS, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_write | skr_use_uninitialized, &scene->step_args);
+	for (uint32_t i = 0; i < 2; i++)
+		skr_buffer_create(NULL, STEP_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_compute_write | skr_use_uninitialized, &scene->step_data[i]);
+
 	// Peeking blocks on WebGPU, which a browser refuses
 #ifndef __EMSCRIPTEN__
-	if (skr_buffer_create(NULL, FILL_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_readback | skr_use_compute_write | skr_use_uninitialized, &scene->peek_buffer) == skr_err_success) {
-		skr_buffer_set_name   (&scene->peek_buffer, "peek_buffer");
-		skr_compute_create    (&scene->fill_shader, (skr_compute_info_t){0}, &scene->peek_compute);
-		skr_compute_set_buffer(&scene->peek_compute, "output", &scene->peek_buffer);
-		skr_compute_set_param (&scene->peek_compute, "count", sksc_shader_var_uint, 1, &(uint32_t){FILL_COUNT});
-	}
+	if (skr_buffer_create(NULL, FILL_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_readback | skr_use_compute_write | skr_use_uninitialized, &scene->peek_buffer) == skr_err_success)
+		skr_buffer_set_name(&scene->peek_buffer, "peek_buffer");
 #endif
 #ifdef DMA_BUF_CHECK
 	skr_err_ export_err = skr_buffer_create(NULL, FILL_COUNT, sizeof(uint32_t), skr_buffer_type_storage, skr_use_export | skr_use_readback | skr_use_compute_write | skr_use_uninitialized, &scene->export_buffer);
-	if (export_err == skr_err_success) {
-		skr_buffer_set_name   (&scene->export_buffer, "export_buffer");
-		skr_compute_create    (&scene->fill_shader, (skr_compute_info_t){0}, &scene->export_compute);
-		skr_compute_set_buffer(&scene->export_compute, "output", &scene->export_buffer);
-		skr_compute_set_param (&scene->export_compute, "count", sksc_shader_var_uint, 1, &(uint32_t){FILL_COUNT});
-	} else {
-		su_log(su_log_info, "scene_tex_copy: exported buffer skipped, unsupported here (%d)", export_err);
-	}
+	if (export_err == skr_err_success) skr_buffer_set_name(&scene->export_buffer, "export_buffer");
+	else                               su_log(su_log_info, "scene_tex_copy: exported buffer skipped, unsupported here (%d)", export_err);
 #endif
 
 	uint32_t pattern[FILL_COUNT];
@@ -267,11 +428,28 @@ static void _scene_tex_copy_destroy(scene_t* s) {
 		skr_buffer_readback_destroy(&scene->buffer_readback);
 	skr_compute_destroy(&scene->fill_compute);
 	skr_buffer_destroy (&scene->fill_buffer);
-	skr_compute_destroy(&scene->peek_compute);
 	skr_buffer_destroy (&scene->peek_buffer);
-	skr_compute_destroy(&scene->export_compute);
 	skr_buffer_destroy (&scene->export_buffer);
 	skr_shader_destroy (&scene->fill_shader);
+
+	su_log(scene->pipe_failures == 0 ? su_log_info : su_log_warning,
+		"scene_tex_copy: compute pipelines: %u rounds of %d sets, %u failures", scene->pipe_rounds, PIPE_SETS, scene->pipe_failures);
+	if (scene->pipe_pending)
+		skr_buffer_readback_destroy(&scene->pipe_readback);
+	skr_buffer_destroy(&scene->pipe_buffer);
+
+	su_log(scene->step_failures == 0 ? su_log_info : su_log_warning,
+		"scene_tex_copy: indirect dispatch: %u rounds of %d passes, %u failures", scene->step_rounds, STEP_BATCHES * STEP_PASSES, scene->step_failures);
+	for (uint32_t i = 0; i < 2; i++) {
+		if (scene->step_pending)
+			skr_buffer_readback_destroy(&scene->step_readback[i]);
+		skr_buffer_destroy(&scene->step_data[i]);
+	}
+	skr_buffer_destroy (&scene->step_counts);
+	skr_buffer_destroy (&scene->step_args);
+	skr_buffer_destroy (&scene->step_not_storage);
+	skr_compute_destroy(&scene->step_compute);
+	skr_shader_destroy (&scene->step_shader);
 
 	su_log(scene->rename_failures == 0 ? su_log_info : su_log_warning,
 		"scene_tex_copy: buffer rename: %u rounds of %d sets, %u failures", scene->rename_rounds, RENAME_SETS, scene->rename_failures);
@@ -336,7 +514,7 @@ static void _scene_tex_copy_update(scene_t* s, float delta_time) {
 
 	// Check if the buffer readback is complete, and verify the compute pattern
 	if (scene->buffer_readback_pending && skr_future_check(&scene->buffer_readback.future) == skr_future_state_ready) {
-		bool ok = scene->buffer_readback.size == FILL_COUNT * sizeof(uint32_t) && _fill_matches((const uint32_t*)scene->buffer_readback.data);
+		bool ok = scene->buffer_readback.size == FILL_COUNT * sizeof(uint32_t) && _fill_matches((const uint32_t*)scene->buffer_readback.data, FILL_COUNT, 42);
 		su_log(ok ? su_log_info : su_log_warning, "scene_tex_copy: buffer readback %s",
 			ok ? "matches the compute pattern" : "DOES NOT match the compute pattern");
 
@@ -350,7 +528,7 @@ static void _scene_tex_copy_update(scene_t* s, float delta_time) {
 		if (skr_buffer_is_valid(&scene->peek_buffer)) {
 			uint32_t values[FILL_COUNT];
 			skr_buffer_peek(&scene->peek_buffer, values, sizeof(values));
-			bool ok = _fill_matches(values);
+			bool ok = _fill_matches(values, FILL_COUNT, 42);
 			su_log(ok ? su_log_info : su_log_warning, "scene_tex_copy: readback buffer peek %s", ok ? "matches the compute pattern" : "DOES NOT match the compute pattern");
 		}
 #ifdef DMA_BUF_CHECK
@@ -387,6 +565,36 @@ static void _scene_tex_copy_update(scene_t* s, float delta_time) {
 		scene->rename_pending = false;
 		scene->rename_rounds++;
 		scene->rename_base   += RENAME_SETS;
+	}
+
+	if (scene->pipe_pending && skr_future_check(&scene->pipe_readback.future) == skr_future_state_ready) {
+		const uint32_t* values = (const uint32_t*)scene->pipe_readback.data;
+		for (uint32_t i = 0; i < PIPE_SETS; i++) {
+			uint32_t seed = _pipe_seed(scene->pipe_rounds, i);
+			if (_fill_matches(&values[i * PIPE_SLICE], PIPE_SLICE, seed)) continue;
+			if (scene->pipe_failures == 0)
+				su_log(su_log_warning, "scene_tex_copy: compute pipelines: round %u, dispatch %u wrote %u, expected %u", scene->pipe_rounds, i, values[i * PIPE_SLICE], seed);
+			scene->pipe_failures++;
+			break;
+		}
+		skr_buffer_readback_destroy(&scene->pipe_readback);
+		scene->pipe_pending = false;
+		scene->pipe_rounds++;
+	}
+
+	if (scene->step_pending
+		&& skr_future_check(&scene->step_readback[0].future) == skr_future_state_ready
+		&& skr_future_check(&scene->step_readback[1].future) == skr_future_state_ready) {
+		const uint32_t* values[2] = { (const uint32_t*)scene->step_readback[0].data, (const uint32_t*)scene->step_readback[1].data };
+		if (!_step_matches(scene->step_rounds, values)) {
+			if (scene->step_failures == 0)
+				su_log(su_log_warning, "scene_tex_copy: indirect dispatch: round %u DOES NOT match the CPU's values", scene->step_rounds);
+			scene->step_failures++;
+		}
+		skr_buffer_readback_destroy(&scene->step_readback[0]);
+		skr_buffer_readback_destroy(&scene->step_readback[1]);
+		scene->step_pending = false;
+		scene->step_rounds++;
 	}
 }
 
@@ -441,7 +649,7 @@ static void _scene_tex_copy_render(scene_t* s, int32_t width, int32_t height,
 
 	// Dispatch the fill and read its result back (once only)
 	if (!scene->buffer_readback_done && !scene->buffer_readback_pending) {
-		skr_compute_execute(&scene->fill_compute, (FILL_COUNT + 63) / 64, 1, 1); // 64 = [numthreads] in buffer_fill.hlsl
+		_fill_dispatch(scene, &scene->fill_buffer);
 		skr_err_ err = skr_buffer_readback(&scene->fill_buffer, &scene->buffer_readback);
 		if (err == skr_err_success) {
 			scene->buffer_readback_pending = true;
@@ -452,8 +660,8 @@ static void _scene_tex_copy_render(scene_t* s, int32_t width, int32_t height,
 	}
 
 	if (!scene->peek_done && !scene->peek_pending) {
-		if (skr_buffer_is_valid(&scene->peek_buffer))   skr_compute_execute(&scene->peek_compute,   (FILL_COUNT + 63) / 64, 1, 1);
-		if (skr_buffer_is_valid(&scene->export_buffer)) skr_compute_execute(&scene->export_compute, (FILL_COUNT + 63) / 64, 1, 1);
+		if (skr_buffer_is_valid(&scene->peek_buffer))   _fill_dispatch(scene, &scene->peek_buffer);
+		if (skr_buffer_is_valid(&scene->export_buffer)) _fill_dispatch(scene, &scene->export_buffer);
 		scene->peek_future  = skr_future_get(); // This frame's, still recording
 		scene->peek_pending = true;
 	}
@@ -467,6 +675,18 @@ static void _scene_tex_copy_render(scene_t* s, int32_t width, int32_t height,
 			skr_compute_execute(&scene->rename_compute, 1, 1, 1);
 		}
 		scene->rename_pending = skr_buffer_readback(&scene->rename_output, &scene->rename_readback) == skr_err_success;
+	}
+
+	if (!scene->pipe_pending && scene->pipe_rounds < PIPE_ROUNDS) {
+		_pipe_dispatch_round(scene);
+		scene->pipe_pending = skr_buffer_readback(&scene->pipe_buffer, &scene->pipe_readback) == skr_err_success;
+	}
+
+	if (!scene->step_pending && scene->step_rounds < STEP_ROUNDS) {
+		_step_dispatch_round(scene);
+		bool read_0 = skr_buffer_readback(&scene->step_data[0], &scene->step_readback[0]) == skr_err_success;
+		bool read_1 = skr_buffer_readback(&scene->step_data[1], &scene->step_readback[1]) == skr_err_success;
+		scene->step_pending = read_0 && read_1;
 	}
 
 	// First pass: Create icon textures for each sphere (once only)

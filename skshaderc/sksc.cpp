@@ -360,11 +360,12 @@ bool sksc_compile(const char *filename, const char *hlsl_text, sksc_settings_t *
 			free(spirv_stage.code);
 	}
 
-	sksc_meta_assign_defaults(ast_defaults, var_meta, &out_file->meta);
+	bool meta_ok = sksc_meta_assign_defaults(ast_defaults, var_meta, &out_file->meta);
 	var_meta.free();
 	ast_defaults.free();
 	out_file->stage_count = (uint32_t)stages.count;
 	out_file->stages      = stages.data;
+	if (!meta_ok) return false;
 
 	if (!settings->silent_info) {
 		sksc_log_shader_info(out_file);
@@ -760,6 +761,7 @@ void sksc_build_file(const sksc_shader_file_t *file, bool keep_debug_names, void
 	data.write(file->meta.wave_size);
 	data.write(file->meta.tile_apron[0]); // v11: //--apron (QCOM tile shading)
 	data.write(file->meta.tile_apron[1]);
+	for (int32_t i = 0; i < 3; i++) data.write(file->meta.group_items[i]); // v14
 
 	for (uint32_t i = 0; i < file->meta.buffer_count; i++) {
 		sksc_shader_buffer_t *buff = &file->meta.buffers[i];

@@ -212,11 +212,20 @@ typedef struct skr_material_t {
 	uint32_t               instance_buffer_stride; // Element size of instance buffer (0 = no instance buffer)
 } skr_material_t;
 
+// One set of spec constant values for a compute
+typedef struct skr_compute_pipeline_t {
+	struct skr_compute_pipeline_t* next;
+	uint32_t                       spec_values[SKR_MAX_SPEC_CONSTANTS];
+	WGPUComputePipeline            pipeline;
+	uint32_t                       last_used; // Frame when another pipeline took its place at the front
+} skr_compute_pipeline_t;
+
 typedef struct skr_compute_t {
 	const skr_shader_t*    shader;  // Reference to shader (not owned)
 	WGPUPipelineLayout     layout;
 	WGPUBindGroupLayout    bind_group_layout;
-	WGPUComputePipeline    pipeline;
+	skr_compute_pipeline_t*       pipelines; // Most recently used first
+	const skr_compute_pipeline_t* pipeline;  // The one execute uses
 
 	skr_material_bind_t*   binds;
 	uint32_t               bind_count;

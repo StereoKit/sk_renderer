@@ -1177,6 +1177,7 @@ bool skr_init(skr_settings_t settings) {
 	_skr_vk.max_draw_indirect     = device_props.limits.maxDrawIndirectCount;
 	_skr_vk.min_ubo_offset_align  = (uint32_t)device_props.limits.minUniformBufferOffsetAlignment;
 	_skr_vk.min_ssbo_offset_align = (uint32_t)device_props.limits.minStorageBufferOffsetAlignment;
+	memcpy(_skr_vk.max_compute_groups, device_props.limits.maxComputeWorkGroupCount, sizeof(_skr_vk.max_compute_groups));
 
 	// Calculate maximum supported MSAA sample count (intersection of color + depth)
 	VkSampleCountFlags supported_samples =

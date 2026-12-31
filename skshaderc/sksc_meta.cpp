@@ -956,8 +956,8 @@ array_t<sksc_meta_item_t> sksc_meta_find_defaults(const char *hlsl_text) {
 			const char *name_end   = tag_str?tag_str:(value_str?value_str:comment_end);
 			trim_str(&name_start, &name_end);
 			char name[32];
-			int64_t ct = name_end - name_start;
-			memcpy(name, name_start, mini(sizeof(name), ct));
+			int64_t ct = maxi(0, mini(sizeof(name)-1, name_end - name_start));
+			memcpy(name, name_start, ct);
 			name[ct] = '\0';
 
 			char tag[64]; tag[0] = '\0';
@@ -965,8 +965,8 @@ array_t<sksc_meta_item_t> sksc_meta_find_defaults(const char *hlsl_text) {
 				const char *tag_start = tag_str + 1;
 				const char *tag_end   = value_str ? value_str : comment_end;
 				trim_str(&tag_start, &tag_end);
-				ct = maxi(0, tag_end - tag_start);
-				memcpy(tag, tag_start, mini(sizeof(tag), ct));
+				ct = maxi(0, mini(sizeof(tag)-1, tag_end - tag_start));
+				memcpy(tag, tag_start, ct);
 				tag[ct] = '\0';
 			}
 
@@ -975,8 +975,8 @@ array_t<sksc_meta_item_t> sksc_meta_find_defaults(const char *hlsl_text) {
 				const char *value_start = value_str + 1;
 				const char *value_end   = comment_end;
 				trim_str(&value_start, &value_end);
-				ct = maxi(0, value_end - value_start);
-				memcpy(value, value_start, mini(sizeof(value), ct));
+				ct = maxi(0, mini(sizeof(value)-1, value_end - value_start));
+				memcpy(value, value_start, ct);
 				value[ct] = '\0';
 			}
 
@@ -1022,7 +1022,29 @@ static void _sksc_write_var_default(sksc_shader_buffer_t *buff, sksc_shader_var_
 
 ///////////////////////////////////////////
 
-void sksc_meta_assign_defaults(array_t<sksc_ast_default_t> ast_defaults, array_t<sksc_meta_item_t> comment_overrides, sksc_shader_meta_t *ref_meta) {
+// Up to three comma separated positive ints. Axes that are left out are 1.
+static bool sksc_parse_group_items(const char *text, uint32_t out_items[3]) {
+	uint32_t items[3] = { 1, 1, 1 };
+	for (int32_t i = 0; i < 3; i++) {
+		char   *end = nullptr;
+		int64_t v   = strtoll(text, &end, 10);
+		if (end == text || v < 1 || v > INT32_MAX) return false;
+		items[i] = (uint32_t)v;
+		while (*end == ' ' || *end == '\t') end++;
+		if (*end == '\0') {
+			memcpy(out_items, items, sizeof(items));
+			return true;
+		}
+		if (*end != ',') return false;
+		text = end + 1;
+	}
+	return false;
+}
+
+///////////////////////////////////////////
+
+bool sksc_meta_assign_defaults(array_t<sksc_ast_default_t> ast_defaults, array_t<sksc_meta_item_t> comment_overrides, sksc_shader_meta_t *ref_meta) {
+	bool result = true;
 	sksc_shader_buffer_t *buff = ref_meta->global_buffer_id == -1 ? nullptr : &ref_meta->buffers[ref_meta->global_buffer_id];
 
 	// First, apply AST defaults (actual HLSL initializers)
@@ -1079,8 +1101,8 @@ void sksc_meta_assign_defaults(array_t<sksc_ast_default_t> ast_defaults, array_t
 				char *end   = strchr(start, ',');
 				char  param[64];
 				for (int32_t c = 0; c <= commas && value_count < 16; c++) {
-					int32_t length = (int32_t)(end == nullptr ? mini(sizeof(param)-1, strlen(start)) : end - start);
-					memcpy(param, start, mini(sizeof(param), length));
+					int32_t length = (int32_t)mini(sizeof(param)-1, end == nullptr ? strlen(start) : end - start);
+					memcpy(param, start, length);
 					param[length] = '\0';
 
 					values[value_count++] = atof(param);
@@ -1120,10 +1142,19 @@ void sksc_meta_assign_defaults(array_t<sksc_ast_default_t> ast_defaults, array_t
 			}
 		}
 
+		if (strcmp(item->name, "group_items") == 0) {
+			found += 1;
+			if (!sksc_parse_group_items(item->value, ref_meta->group_items)) {
+				sksc_log_at(sksc_log_level_err, item->row, item->col, "group_items must be 1 to 3 positive integers, got '%s'", item->value);
+				result = false;
+			}
+		}
+
 		if (found != 1) {
 			sksc_log_at(sksc_log_level_warn, item->row, item->col, "Can't find shader var named '%s'", item->name);
 		}
 	}
+	return result;
 }
 
 ///////////////////////////////////////////

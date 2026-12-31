@@ -97,6 +97,17 @@ static inline uint32_t pack_quat_smallest3(float4 q) {
 #define RADIX_BINS      256
 #define RADIX_PART_SIZE 3840  // 256 threads * 15 keys
 
+// Matches the loose uniforms in gpu_sort_common.hlsli, then gpu_sort_init.hlsl's
+typedef struct {
+	uint32_t num_keys;
+	uint32_t radix_shift;
+	uint32_t thread_blocks;
+	uint32_t init_pass;
+	float    cam_pos[3];
+} sort_params_t;
+
+#define SORT_BIND_COUNT 7
+
 // Scene state
 typedef struct {
 	scene_t         base;
@@ -128,8 +139,8 @@ typedef struct {
 	skr_compute_t   sort_upsweep;
 	skr_compute_t   sort_scan;
 	skr_compute_t   sort_downsweep;
+	skr_compute_bind_t sort_binds[2][SORT_BIND_COUNT]; // Odd radix passes swap the A/B buffers
 	uint32_t        thread_blocks;    // Number of partitions for radix sort
-	bool            sort_buffers_swapped; // Track ping-pong state
 
 	// UI controls
 	float           splat_scale;
@@ -513,39 +524,20 @@ static scene_t* _scene_gaussian_splat_create(void) {
 		skr_compute_create(&scene->sort_scan_shader, (skr_compute_info_t){0}, &scene->sort_scan);
 		skr_compute_create(&scene->sort_downsweep_shader, (skr_compute_info_t){0}, &scene->sort_downsweep);
 
-		// Bind all buffers to all shaders (even if not all used, they're declared)
-		// Init kernel buffers
-		skr_compute_set_buffer(&scene->sort_init, "splats",        &scene->splat_buffer);
-		skr_compute_set_buffer(&scene->sort_init, "b_sort",        &scene->sort_keys_a);
-		skr_compute_set_buffer(&scene->sort_init, "b_alt",         &scene->sort_keys_b);
-		skr_compute_set_buffer(&scene->sort_init, "b_sortPayload", &scene->sort_payload_a);
-		skr_compute_set_buffer(&scene->sort_init, "b_altPayload",  &scene->sort_payload_b);
-		skr_compute_set_buffer(&scene->sort_init, "b_globalHist",  &scene->global_hist);
-		skr_compute_set_buffer(&scene->sort_init, "b_passHist",    &scene->pass_hist);
-
-		// Upsweep kernel buffers (b_sort set dynamically for ping-pong)
-		skr_compute_set_buffer(&scene->sort_upsweep, "b_sort",        &scene->sort_keys_a);
-		skr_compute_set_buffer(&scene->sort_upsweep, "b_alt",         &scene->sort_keys_b);
-		skr_compute_set_buffer(&scene->sort_upsweep, "b_sortPayload", &scene->sort_payload_a);
-		skr_compute_set_buffer(&scene->sort_upsweep, "b_altPayload",  &scene->sort_payload_b);
-		skr_compute_set_buffer(&scene->sort_upsweep, "b_passHist",    &scene->pass_hist);
-		skr_compute_set_buffer(&scene->sort_upsweep, "b_globalHist",  &scene->global_hist);
-
-		// Scan kernel buffers
-		skr_compute_set_buffer(&scene->sort_scan, "b_sort",        &scene->sort_keys_a);
-		skr_compute_set_buffer(&scene->sort_scan, "b_alt",         &scene->sort_keys_b);
-		skr_compute_set_buffer(&scene->sort_scan, "b_sortPayload", &scene->sort_payload_a);
-		skr_compute_set_buffer(&scene->sort_scan, "b_altPayload",  &scene->sort_payload_b);
-		skr_compute_set_buffer(&scene->sort_scan, "b_passHist",    &scene->pass_hist);
-		skr_compute_set_buffer(&scene->sort_scan, "b_globalHist",  &scene->global_hist);
-
-		// Downsweep kernel buffers (set dynamically for ping-pong)
-		skr_compute_set_buffer(&scene->sort_downsweep, "b_sort",        &scene->sort_keys_a);
-		skr_compute_set_buffer(&scene->sort_downsweep, "b_alt",         &scene->sort_keys_b);
-		skr_compute_set_buffer(&scene->sort_downsweep, "b_sortPayload", &scene->sort_payload_a);
-		skr_compute_set_buffer(&scene->sort_downsweep, "b_altPayload",  &scene->sort_payload_b);
-		skr_compute_set_buffer(&scene->sort_downsweep, "b_passHist",    &scene->pass_hist);
-		skr_compute_set_buffer(&scene->sort_downsweep, "b_globalHist",  &scene->global_hist);
+		// The kernels share registers, and dispatch skips the ones a kernel lacks.
+		// Downsweep is the only one that uses every sort buffer.
+		skr_buffer_t* keys   [2] = { &scene->sort_keys_a,    &scene->sort_keys_b    };
+		skr_buffer_t* payload[2] = { &scene->sort_payload_a, &scene->sort_payload_b };
+		for (int32_t i = 0; i < 2; i++) {
+			skr_compute_bind_t* binds = scene->sort_binds[i];
+			binds[0] = (skr_compute_bind_t){ .bind = skr_compute_get_bind(&scene->sort_init,      "splats"),        .buffer = &scene->splat_buffer };
+			binds[1] = (skr_compute_bind_t){ .bind = skr_compute_get_bind(&scene->sort_downsweep, "b_sort"),        .buffer = keys   [i]           };
+			binds[2] = (skr_compute_bind_t){ .bind = skr_compute_get_bind(&scene->sort_downsweep, "b_alt"),         .buffer = keys   [1 - i]       };
+			binds[3] = (skr_compute_bind_t){ .bind = skr_compute_get_bind(&scene->sort_downsweep, "b_sortPayload"), .buffer = payload[i]           };
+			binds[4] = (skr_compute_bind_t){ .bind = skr_compute_get_bind(&scene->sort_downsweep, "b_altPayload"),  .buffer = payload[1 - i]       };
+			binds[5] = (skr_compute_bind_t){ .bind = skr_compute_get_bind(&scene->sort_downsweep, "b_globalHist"),  .buffer = &scene->global_hist  };
+			binds[6] = (skr_compute_bind_t){ .bind = skr_compute_get_bind(&scene->sort_downsweep, "b_passHist"),    .buffer = &scene->pass_hist    };
+		}
 
 		su_log(su_log_info, "gaussian_splat: GPU sort shaders loaded successfully");
 	} else {
@@ -616,6 +608,10 @@ static bool _float3_approx_equal(float3 a, float3 b, float epsilon) {
 	       (dz > -epsilon && dz < epsilon);
 }
 
+static void _sort_dispatch(const scene_gaussian_splat_t* scene, const skr_compute_t* kernel, uint32_t pass, const sort_params_t* params, uint32_t groups) {
+	skr_compute_dispatch(kernel, NULL, scene->sort_binds[pass % 2], SORT_BIND_COUNT, false, params, sizeof(*params), groups, 1, 1);
+}
+
 // Run GPU radix sort using GPUSorting library (Thomas Smith)
 // 8-bit LSD radix sort with 4 passes (one per byte)
 // Uses wave intrinsics for correct, stable sorting
@@ -640,70 +636,39 @@ static void _run_gpu_sort(scene_gaussian_splat_t* scene, float3 cam_pos) {
 
 	uint32_t dispatch_splats = (scene->splat_count + 255) / 256;
 
+	sort_params_t params = {
+		.num_keys      = scene->splat_count,
+		.thread_blocks = scene->thread_blocks,
+		.cam_pos       = { cam_pos.x, cam_pos.y, cam_pos.z },
+	};
+
 	// === INIT PHASE ===
 	// Pass 0: Clear global histogram
-	skr_compute_set_param(&scene->sort_init, "e_numKeys",     sksc_shader_var_uint,  1, &scene->splat_count);
-	skr_compute_set_param(&scene->sort_init, "e_threadBlocks", sksc_shader_var_uint, 1, &scene->thread_blocks);
-	skr_compute_set_param(&scene->sort_init, "e_initPass",    sksc_shader_var_uint,  1, &(uint32_t){0});
-	skr_compute_execute(&scene->sort_init, 4, 1, 1);  // 4 workgroups * 256 = 1024 threads
+	params.init_pass = 0;
+	_sort_dispatch(scene, &scene->sort_init, 0, &params, 4);  // 4 workgroups * 256 = 1024 threads
 
 	// Pass 1: Compute depths and initialize keys/payloads
-	skr_compute_set_param(&scene->sort_init, "e_camPos",   sksc_shader_var_float, 3, &cam_pos);
-	skr_compute_set_param(&scene->sort_init, "e_initPass", sksc_shader_var_uint,  1, &(uint32_t){1});
-	skr_compute_execute(&scene->sort_init, dispatch_splats, 1, 1);
-
-	// Set common parameters for sorting kernels
-	skr_compute_set_param(&scene->sort_upsweep,   "e_numKeys",      sksc_shader_var_uint, 1, &scene->splat_count);
-	skr_compute_set_param(&scene->sort_upsweep,   "e_threadBlocks", sksc_shader_var_uint, 1, &scene->thread_blocks);
-	skr_compute_set_param(&scene->sort_scan,      "e_numKeys",      sksc_shader_var_uint, 1, &scene->splat_count);
-	skr_compute_set_param(&scene->sort_scan,      "e_threadBlocks", sksc_shader_var_uint, 1, &scene->thread_blocks);
-	skr_compute_set_param(&scene->sort_downsweep, "e_numKeys",      sksc_shader_var_uint, 1, &scene->splat_count);
-	skr_compute_set_param(&scene->sort_downsweep, "e_threadBlocks", sksc_shader_var_uint, 1, &scene->thread_blocks);
+	params.init_pass = 1;
+	_sort_dispatch(scene, &scene->sort_init, 0, &params, dispatch_splats);
 
 	// === SORT PHASE: 4 radix passes (one per byte) ===
 	// After 4 passes (even number), result is back in original buffers
-	bool is_even = true;
-	for (uint32_t radix_shift = 0; radix_shift < 32; radix_shift += 8) {
-		// Set radix shift for this pass
-		skr_compute_set_param(&scene->sort_upsweep,   "e_radixShift", sksc_shader_var_uint, 1, &radix_shift);
-		skr_compute_set_param(&scene->sort_scan,      "e_radixShift", sksc_shader_var_uint, 1, &radix_shift);
-		skr_compute_set_param(&scene->sort_downsweep, "e_radixShift", sksc_shader_var_uint, 1, &radix_shift);
-
-		// Set buffer bindings for ping-pong. Upsweep only reads b_sort, but its
-		// b_alt still has to swap along — WebGPU rejects the same buffer bound
-		// at two writable bindings, even unused ones.
-		if (is_even) {
-			skr_compute_set_buffer(&scene->sort_upsweep,   "b_sort",        &scene->sort_keys_a);
-			skr_compute_set_buffer(&scene->sort_upsweep,   "b_alt",         &scene->sort_keys_b);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_sort",        &scene->sort_keys_a);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_alt",         &scene->sort_keys_b);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_sortPayload", &scene->sort_payload_a);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_altPayload",  &scene->sort_payload_b);
-		} else {
-			skr_compute_set_buffer(&scene->sort_upsweep,   "b_sort",        &scene->sort_keys_b);
-			skr_compute_set_buffer(&scene->sort_upsweep,   "b_alt",         &scene->sort_keys_a);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_sort",        &scene->sort_keys_b);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_alt",         &scene->sort_keys_a);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_sortPayload", &scene->sort_payload_b);
-			skr_compute_set_buffer(&scene->sort_downsweep, "b_altPayload",  &scene->sort_payload_a);
-		}
+	params.init_pass = 2;
+	for (uint32_t pass = 0; pass < 4; pass++) {
+		params.radix_shift = pass * 8;
 
 		// Upsweep: build per-partition histograms
-		skr_compute_execute(&scene->sort_upsweep, scene->thread_blocks, 1, 1);
+		_sort_dispatch(scene, &scene->sort_upsweep, pass, &params, scene->thread_blocks);
 
 		// Global sum: convert globalHist from counts to exclusive prefix sums
 		// Uses e_radixShift to determine which 256-entry section to process
-		skr_compute_set_param(&scene->sort_init, "e_initPass",   sksc_shader_var_uint, 1, &(uint32_t){2});
-		skr_compute_set_param(&scene->sort_init, "e_radixShift", sksc_shader_var_uint, 1, &radix_shift);
-		skr_compute_execute(&scene->sort_init, 1, 1, 1);
+		_sort_dispatch(scene, &scene->sort_init, pass, &params, 1);
 
 		// Scan: exclusive prefix sum over partition histograms (256 workgroups, one per digit)
-		skr_compute_execute(&scene->sort_scan, 256, 1, 1);
+		_sort_dispatch(scene, &scene->sort_scan, pass, &params, 256);
 
 		// Downsweep: rank keys and scatter to sorted positions
-		skr_compute_execute(&scene->sort_downsweep, scene->thread_blocks, 1, 1);
-
-		is_even = !is_even;
+		_sort_dispatch(scene, &scene->sort_downsweep, pass, &params, scene->thread_blocks);
 	}
 
 	// After 4 passes, sorted payloads are in sort_payload_a
@@ -714,7 +679,6 @@ static void _run_gpu_sort(scene_gaussian_splat_t* scene, float3 cam_pos) {
 	scene->initial_sort_complete = true;
 	scene->last_sorted_cam_pos   = cam_pos;
 	scene->needs_resort          = false;
-	scene->sort_buffers_swapped  = false;
 }
 
 // Run sort compute shader - called from update to ensure compute runs before render
@@ -900,41 +864,6 @@ static void _scene_gaussian_splat_render_ui(scene_t* base) {
 				if (_load_splat_ply(scene, path)) {
 					if (scene->ply_path) free(scene->ply_path);
 					scene->ply_path = path;
-
-					// Update compute bindings for all 4 sort kernels (bind all buffers to all)
-					if (skr_compute_is_valid(&scene->sort_init)) {
-						skr_compute_set_buffer(&scene->sort_init, "splats",        &scene->splat_buffer);
-						skr_compute_set_buffer(&scene->sort_init, "b_sort",        &scene->sort_keys_a);
-						skr_compute_set_buffer(&scene->sort_init, "b_alt",         &scene->sort_keys_b);
-						skr_compute_set_buffer(&scene->sort_init, "b_sortPayload", &scene->sort_payload_a);
-						skr_compute_set_buffer(&scene->sort_init, "b_altPayload",  &scene->sort_payload_b);
-						skr_compute_set_buffer(&scene->sort_init, "b_globalHist",  &scene->global_hist);
-						skr_compute_set_buffer(&scene->sort_init, "b_passHist",    &scene->pass_hist);
-					}
-					if (skr_compute_is_valid(&scene->sort_upsweep)) {
-						skr_compute_set_buffer(&scene->sort_upsweep, "b_sort",        &scene->sort_keys_a);
-						skr_compute_set_buffer(&scene->sort_upsweep, "b_alt",         &scene->sort_keys_b);
-						skr_compute_set_buffer(&scene->sort_upsweep, "b_sortPayload", &scene->sort_payload_a);
-						skr_compute_set_buffer(&scene->sort_upsweep, "b_altPayload",  &scene->sort_payload_b);
-						skr_compute_set_buffer(&scene->sort_upsweep, "b_passHist",    &scene->pass_hist);
-						skr_compute_set_buffer(&scene->sort_upsweep, "b_globalHist",  &scene->global_hist);
-					}
-					if (skr_compute_is_valid(&scene->sort_scan)) {
-						skr_compute_set_buffer(&scene->sort_scan, "b_sort",        &scene->sort_keys_a);
-						skr_compute_set_buffer(&scene->sort_scan, "b_alt",         &scene->sort_keys_b);
-						skr_compute_set_buffer(&scene->sort_scan, "b_sortPayload", &scene->sort_payload_a);
-						skr_compute_set_buffer(&scene->sort_scan, "b_altPayload",  &scene->sort_payload_b);
-						skr_compute_set_buffer(&scene->sort_scan, "b_passHist",    &scene->pass_hist);
-						skr_compute_set_buffer(&scene->sort_scan, "b_globalHist",  &scene->global_hist);
-					}
-					if (skr_compute_is_valid(&scene->sort_downsweep)) {
-						skr_compute_set_buffer(&scene->sort_downsweep, "b_sort",        &scene->sort_keys_a);
-						skr_compute_set_buffer(&scene->sort_downsweep, "b_alt",         &scene->sort_keys_b);
-						skr_compute_set_buffer(&scene->sort_downsweep, "b_sortPayload", &scene->sort_payload_a);
-						skr_compute_set_buffer(&scene->sort_downsweep, "b_altPayload",  &scene->sort_payload_b);
-						skr_compute_set_buffer(&scene->sort_downsweep, "b_passHist",    &scene->pass_hist);
-						skr_compute_set_buffer(&scene->sort_downsweep, "b_globalHist",  &scene->global_hist);
-					}
 				} else {
 					free(path);
 				}

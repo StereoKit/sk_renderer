@@ -15,6 +15,13 @@ typedef struct {
 	bool          initialized;
 } tex_psnr_state_t;
 
+// Matches the loose uniforms in tex_psnr.hlsl
+typedef struct {
+	uint32_t image_width;
+	uint32_t image_height;
+	uint32_t groups_x;
+} tex_psnr_params_t;
+
 static tex_psnr_state_t g_psnr = {0};
 
 void tex_psnr_init(void) {
@@ -57,16 +64,17 @@ double tex_psnr(const skr_tex_t* reference, const skr_tex_t* compressed) {
 	// both inside and outside an open frame (see compress/tex_compress.c).
 	skr_cmd_begin();
 
-	skr_compute_set_tex   (&g_psnr.compute, "tex_ref",     (skr_tex_t*)reference);
-	skr_compute_set_tex   (&g_psnr.compute, "tex_cmp",     (skr_tex_t*)compressed);
-	skr_compute_set_buffer(&g_psnr.compute, "partial_sse", &partials);
-
-	uint32_t val;
-	val = (uint32_t)size.x; skr_compute_set_param(&g_psnr.compute, "image_width",  sksc_shader_var_uint, 1, &val);
-	val = (uint32_t)size.y; skr_compute_set_param(&g_psnr.compute, "image_height", sksc_shader_var_uint, 1, &val);
-	val = groups_x;         skr_compute_set_param(&g_psnr.compute, "groups_x",     sksc_shader_var_uint, 1, &val);
-
-	skr_compute_execute(&g_psnr.compute, groups_x, groups_y, 1);
+	skr_compute_bind_t binds[] = {
+		{ .bind = skr_compute_get_bind(&g_psnr.compute, "tex_ref"),     .tex    = (skr_tex_t*)reference  },
+		{ .bind = skr_compute_get_bind(&g_psnr.compute, "tex_cmp"),     .tex    = (skr_tex_t*)compressed },
+		{ .bind = skr_compute_get_bind(&g_psnr.compute, "partial_sse"), .buffer = &partials              },
+	};
+	tex_psnr_params_t params = {
+		.image_width  = (uint32_t)size.x,
+		.image_height = (uint32_t)size.y,
+		.groups_x     = groups_x,
+	};
+	skr_compute_dispatch(&g_psnr.compute, NULL, binds, 3, false, &params, sizeof(params), groups_x, groups_y, 1);
 
 	skr_future_t f = skr_cmd_flush();
 	skr_future_wait(&f);

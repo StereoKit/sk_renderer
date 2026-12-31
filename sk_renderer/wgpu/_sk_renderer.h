@@ -107,6 +107,8 @@ typedef struct _skr_wgpu_state_t {
 	uint32_t        cmd_slot_next;
 	uint64_t        generation_next;
 
+	uint32_t        frame; // Advances at frame begin
+
 	_skr_atomic(uint64_t) next_uid; // see _skr_uid_new
 
 	bool                initialized;
@@ -186,7 +188,7 @@ WGPUVertexFormat  _skr_vert_format(const skr_vert_component_t* c);
 // Material bind pool (skr_material.c)
 skr_material_bind_t* _skr_bind_pool_get(int32_t start); // lock-free; chunked storage never moves
 void _skr_pass_inputs_set(WGPUTextureView color, WGPUTextureView depth); // views lowered postfx stages read as subpass inputs
-void _skr_transient_tick (void); // advance the transient pool's frame clock + evict idle entries; call at frame begin
+void _skr_transient_tick (void); // release and evict idle entries; call at frame begin
 const WGPUPassTimestampWrites* _skr_timer_pass_writes(WGPUPassTimestampWrites* ts); // fill ts with a per-pass timestamp pair; NULL = timing off
 
 // Encode one fullscreen-triangle pass into `encoder`: single color target,

@@ -355,7 +355,7 @@ static void _te_dispatch(const skr_compute_t* compute, const skr_compute_bind_t*
 	// Each dispatch axis guarantees 65535 groups, so the flat index wraps
 	params.groups_x   = groups < 65535 ? groups : 65535;
 	uint32_t groups_y = (groups + params.groups_x - 1) / params.groups_x;
-	skr_compute_dispatch(compute, binds, 2, &params, sizeof(params), params.groups_x, groups_y, layers);
+	skr_compute_dispatch(compute, NULL, binds, 2, false, &params, sizeof(params), params.groups_x, groups_y, layers);
 }
 
 static uint64_t _te_total_blocks(skr_vec3i_t base, uint32_t mip_count, uint32_t layers, const _te_fmt_info_t* info) {

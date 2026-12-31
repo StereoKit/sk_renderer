@@ -350,6 +350,7 @@ void skr_renderer_frame_begin(void) {
 	// now — the items that referenced them were encoded before the frame ended
 	_skr_bind_pool_drain();
 	_skr_pipeline_registry_drain();
+	_skr_wgpu.frame++;
 	_skr_transient_tick();
 	_skr_timer_harvest();
 	_scope_count      = 0;
@@ -1053,7 +1054,6 @@ typedef struct _skr_transient_t {
 #define _SKR_TRANSIENT_IDLE_EVICT 120
 
 static _skr_transient_t _transients[_SKR_TRANSIENT_MAX];
-static uint32_t         _frame_index;
 
 static skr_tex_t* _skr_transient_acquire(skr_tex_fmt_ format, int32_t width, int32_t height, int32_t layers) {
 	for (uint32_t i = 0; i < _SKR_TRANSIENT_MAX; i++) {
@@ -1061,7 +1061,7 @@ static skr_tex_t* _skr_transient_acquire(skr_tex_fmt_ format, int32_t width, int
 		if (t->in_use || t->tex.texture == NULL) continue;
 		if (t->tex.format != format || t->tex.size.x != width || t->tex.size.y != height || (int32_t)t->tex.layer_count != layers) continue;
 		t->in_use          = true;
-		t->last_used_frame = _frame_index;
+		t->last_used_frame = _skr_wgpu.frame;
 		return &t->tex;
 	}
 	for (uint32_t i = 0; i < _SKR_TRANSIENT_MAX; i++) {
@@ -1073,7 +1073,7 @@ static skr_tex_t* _skr_transient_acquire(skr_tex_fmt_ format, int32_t width, int
 			return NULL;
 		skr_tex_set_name(&t->tex, "skr_transient");
 		t->in_use          = true;
-		t->last_used_frame = _frame_index;
+		t->last_used_frame = _skr_wgpu.frame;
 		return &t->tex;
 	}
 	skr_log(skr_log_critical, "Transient texture pool exhausted (%d entries)", _SKR_TRANSIENT_MAX);
@@ -1085,11 +1085,10 @@ static skr_tex_t* _skr_transient_acquire(skr_tex_fmt_ format, int32_t width, int
 // (Content safety: submitted command buffers hold their own texture refs.)
 // Entries idle long enough release their GPU memory.
 void _skr_transient_tick(void) {
-	_frame_index++;
 	for (uint32_t i = 0; i < _SKR_TRANSIENT_MAX; i++) {
 		_skr_transient_t* t = &_transients[i];
 		t->in_use = false;
-		if (t->tex.texture != NULL && _frame_index - t->last_used_frame > _SKR_TRANSIENT_IDLE_EVICT)
+		if (t->tex.texture != NULL && _skr_wgpu.frame - t->last_used_frame > _SKR_TRANSIENT_IDLE_EVICT)
 			skr_tex_destroy(&t->tex);
 	}
 }
@@ -1370,7 +1369,7 @@ void _skr_renderer_sys_shutdown(void) {
 		if (_transients[i].tex.texture) skr_tex_destroy(&_transients[i].tex);
 		memset(&_transients[i], 0, sizeof(_transients[i]));
 	}
-	_frame_index = 0;
+	_skr_wgpu.frame = 0;
 
 	if (skr_material_is_valid(&_depth_resolve_material)) skr_material_destroy(&_depth_resolve_material);
 	if (skr_shader_is_valid(&_depth_resolve_shader))     skr_shader_destroy(&_depth_resolve_shader);

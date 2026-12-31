@@ -449,6 +449,7 @@ typedef struct {
 	float                    timestamp_period;       // ns per tick
 	uint32_t                 min_ubo_offset_align;   // minUniformBufferOffsetAlignment
 	uint32_t                 min_ssbo_offset_align;  // minStorageBufferOffsetAlignment
+	uint32_t                 max_compute_groups[3];  // maxComputeWorkGroupCount
 	int32_t                  max_msaa_samples;       // Maximum supported MSAA sample count
 	uint32_t                 max_storage_size;       // maxStorageBufferRange, capped by maxMemoryAllocationSize
 	uint64_t                 frame_timestamps[SKR_MAX_FRAMES_IN_FLIGHT][_SKR_FRAME_QUERIES];  // [frame][segment start/end pairs]

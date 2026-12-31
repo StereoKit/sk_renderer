@@ -70,6 +70,7 @@ static bool _sksc_load_meta(const uint8_t *bytes, uint32_t size, uint32_t *ref_a
 	_SKSC_TAKE(sizeof(meta->ops_pixel.dynamic_flow)); memcpy(&meta->ops_pixel.dynamic_flow,  &bytes[at], sizeof(meta->ops_pixel.dynamic_flow));  at += sizeof(meta->ops_pixel.dynamic_flow);
 	_SKSC_TAKE(sizeof(meta->wave_size)); memcpy(&meta->wave_size,               &bytes[at], sizeof(meta->wave_size));               at += sizeof(meta->wave_size);
 	_SKSC_TAKE(sizeof(meta->tile_apron)); memcpy(&meta->tile_apron,              &bytes[at], sizeof(meta->tile_apron));              at += sizeof(meta->tile_apron);
+	_SKSC_TAKE(sizeof(meta->group_items)); memcpy(&meta->group_items,             &bytes[at], sizeof(meta->group_items));             at += sizeof(meta->group_items);
 
 	// Every element costs at least a byte on disk, so a count past the file size
 	// is corrupt. Cheaper to reject here than to try allocating for it.

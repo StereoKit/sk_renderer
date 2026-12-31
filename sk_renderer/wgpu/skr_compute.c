@@ -48,9 +48,7 @@ skr_err_ skr_compute_create(const skr_shader_t* shader, skr_compute_info_t info,
 	};
 	out_compute->layout = wgpuDeviceCreatePipelineLayout(_skr_wgpu.device, &layout_desc);
 
-	uint32_t spec_values[SKR_MAX_SPEC_CONSTANTS];
-	_skr_resolve_spec_constants(meta, info.spec_constants, info.spec_constant_count, spec_values);
-	out_compute->pipeline = _skr_compute_pipeline_create(shader, out_compute->layout, spec_values);
+	skr_compute_set_pipeline(out_compute, info);
 	if (out_compute->pipeline == NULL) {
 		skr_compute_destroy(out_compute);
 		return skr_err_device_error;
@@ -70,15 +68,61 @@ skr_err_ skr_compute_create(const skr_shader_t* shader, skr_compute_info_t info,
 	return skr_err_success;
 }
 
-void skr_compute_set_pipeline(skr_compute_t* ref_compute, skr_compute_info_t info) {
-	if (ref_compute == NULL || ref_compute->shader == NULL) return;
-	uint32_t spec_values[SKR_MAX_SPEC_CONSTANTS];
-	_skr_resolve_spec_constants(&ref_compute->shader->meta, info.spec_constants, info.spec_constant_count, spec_values);
-	WGPUComputePipeline pipeline = _skr_compute_pipeline_create(ref_compute->shader, ref_compute->layout, spec_values);
-	if (pipeline) {
-		if (ref_compute->pipeline) wgpuComputePipelineRelease(ref_compute->pipeline);
-		ref_compute->pipeline = pipeline;
+static void _skr_compute_evict_pipelines(skr_compute_t* ref_compute) {
+	uint32_t                 count = 0;
+	skr_compute_pipeline_t** link  = &ref_compute->pipelines;
+	while (*link != NULL) {
+		skr_compute_pipeline_t* curr = *link;
+		count += 1;
+		if (count <= _SKR_COMPUTE_PIPELINE_KEEP || curr == ref_compute->pipeline || _skr_wgpu.frame - curr->last_used <= _SKR_COMPUTE_PIPELINE_FRAMES) {
+			link = &curr->next;
+			continue;
+		}
+		*link = curr->next;
+		wgpuComputePipelineRelease(curr->pipeline);
+		_skr_free(curr);
 	}
+}
+
+const skr_compute_pipeline_t* skr_compute_get_pipeline(skr_compute_t* ref_compute, skr_compute_info_t info) {
+	if (ref_compute == NULL || ref_compute->shader == NULL) return NULL;
+	const sksc_shader_meta_t* meta = &ref_compute->shader->meta;
+
+	uint32_t spec_values[SKR_MAX_SPEC_CONSTANTS];
+	_skr_resolve_spec_constants(meta, info.spec_constants, info.spec_constant_count, spec_values);
+
+	// Callers can hold the front pipeline without asking for it again, so its
+	// time only starts once it's replaced.
+	if (ref_compute->pipelines != NULL) ref_compute->pipelines->last_used = _skr_wgpu.frame;
+
+	for (skr_compute_pipeline_t** link = &ref_compute->pipelines; *link != NULL; link = &(*link)->next) {
+		skr_compute_pipeline_t* curr = *link;
+		if (memcmp(curr->spec_values, spec_values, sizeof(spec_values)) != 0) continue;
+
+		*link                  = curr->next;
+		curr->next             = ref_compute->pipelines;
+		ref_compute->pipelines = curr;
+		return curr;
+	}
+
+	WGPUComputePipeline pipeline = _skr_compute_pipeline_create(ref_compute->shader, ref_compute->layout, spec_values);
+	if (pipeline == NULL) {
+		skr_log(skr_log_critical, "Compute '%s' failed to build a pipeline", meta->name);
+		return NULL;
+	}
+
+	skr_compute_pipeline_t* result = (skr_compute_pipeline_t*)_skr_calloc(1, sizeof(skr_compute_pipeline_t));
+	memcpy(result->spec_values, spec_values, sizeof(spec_values));
+	result->pipeline       = pipeline;
+	result->next           = ref_compute->pipelines;
+	ref_compute->pipelines = result;
+	_skr_compute_evict_pipelines(ref_compute);
+	return result;
+}
+
+void skr_compute_set_pipeline(skr_compute_t* ref_compute, skr_compute_info_t info) {
+	const skr_compute_pipeline_t* pipeline = skr_compute_get_pipeline(ref_compute, info);
+	if (pipeline != NULL) ref_compute->pipeline = pipeline;
 }
 
 bool skr_compute_is_valid(const skr_compute_t* compute) {
@@ -87,7 +131,12 @@ bool skr_compute_is_valid(const skr_compute_t* compute) {
 
 void skr_compute_destroy(skr_compute_t* ref_compute) {
 	if (ref_compute == NULL) return;
-	if (ref_compute->pipeline)          wgpuComputePipelineRelease(ref_compute->pipeline);
+	for (skr_compute_pipeline_t* curr = ref_compute->pipelines; curr != NULL;) {
+		skr_compute_pipeline_t* next = curr->next;
+		wgpuComputePipelineRelease(curr->pipeline);
+		_skr_free(curr);
+		curr = next;
+	}
 	if (ref_compute->layout)            wgpuPipelineLayoutRelease(ref_compute->layout);
 	if (ref_compute->bind_group_layout) wgpuBindGroupLayoutRelease(ref_compute->bind_group_layout);
 	_skr_free(ref_compute->binds);
@@ -97,9 +146,30 @@ void skr_compute_destroy(skr_compute_t* ref_compute) {
 
 ///////////////////////////////////////////////////////////////////////////////
 
-// Everything per-dispatch arrives as arguments, so this never writes to the
-// compute. Shared by execute, execute_indirect, and dispatch.
-static void _skr_compute_record(const skr_compute_t* compute, const skr_material_bind_t* binds, uint32_t bind_count, const void* opt_params, uint32_t params_size, uint32_t x, uint32_t y, uint32_t z, const skr_buffer_t* opt_indirect) {
+static bool _skr_binds_write_buffer(const skr_material_bind_t* binds, uint32_t bind_count, const skr_buffer_t* buffer) {
+	_skr_globals_snap_t globals = _skr_globals_snap();
+	for (uint32_t i = 0; i < bind_count; i++) {
+		if (binds[i].bind.register_type != skr_register_readwrite) continue;
+		const skr_buffer_t* bound = _skr_bind_buffer(globals, &binds[i]);
+		if (bound && bound->buffer == buffer->buffer) return true;
+	}
+	return false;
+}
+
+// Every kind of dispatch ends up here. Everything per-dispatch arrives as
+// arguments, so this never writes to the compute.
+static void _skr_compute_record(const skr_compute_t* compute, const skr_compute_pipeline_t* pipeline, const skr_material_bind_t* binds, uint32_t bind_count, const void* opt_params, uint32_t params_size, uint32_t x, uint32_t y, uint32_t z, const skr_buffer_t* opt_indirect, uint32_t indirect_offset) {
+	uint32_t max = _skr_wgpu.limits.maxComputeWorkgroupsPerDimension;
+	if (x > max || y > max || z > max) {
+		skr_log(skr_log_critical, "Compute dispatch of %ux%ux%u groups in '%s' is over the device limit of %u per axis", x, y, z, compute->shader->meta.name, max);
+		return;
+	}
+	// WebGPU rejects this at submit, which loses the whole command buffer
+	if (opt_indirect && _skr_binds_write_buffer(binds, bind_count, opt_indirect)) {
+		skr_log(skr_log_critical, "Compute dispatch in '%s' writes the buffer its group counts come from, which WebGPU doesn't allow", compute->shader->meta.name);
+		return;
+	}
+
 	_skr_draw_buffers_t db = {0};
 	if (opt_params && params_size > 0) {
 		_skr_bump_uniform_write(opt_params, params_size, &db.material_offset);
@@ -118,10 +188,10 @@ static void _skr_compute_record(const skr_compute_t* compute, const skr_material
 	WGPUPassTimestampWrites   ts;
 	pass_desc.timestampWrites = _skr_timer_pass_writes(&ts);
 	WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(_skr_cmd_get(), &pass_desc);
-	wgpuComputePassEncoderSetPipeline (pass, compute->pipeline);
+	wgpuComputePassEncoderSetPipeline (pass, pipeline->pipeline);
 	if (split) wgpuComputePassEncoderSetBindGroup(pass, 0, _skr_shared_group(false, false), 2, (uint32_t[2]){0, 0});
 	wgpuComputePassEncoderSetBindGroup(pass, split ? 1 : 0, bind_group, dyn_count, dyn_offsets);
-	if (opt_indirect) wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass, opt_indirect->buffer, 0);
+	if (opt_indirect) wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass, opt_indirect->buffer, indirect_offset);
 	else              wgpuComputePassEncoderDispatchWorkgroups        (pass, x, y, z);
 	wgpuComputePassEncoderEnd(pass);
 	wgpuComputePassEncoderRelease(pass);
@@ -130,24 +200,23 @@ static void _skr_compute_record(const skr_compute_t* compute, const skr_material
 
 void skr_compute_execute(skr_compute_t* ref_compute, uint32_t x, uint32_t y, uint32_t z) {
 	if (!skr_compute_is_valid(ref_compute)) return;
-	_skr_compute_record(ref_compute, ref_compute->binds, ref_compute->bind_count, ref_compute->param_buffer, ref_compute->param_buffer_size, x, y, z, NULL);
+	_skr_compute_record(ref_compute, ref_compute->pipeline, ref_compute->binds, ref_compute->bind_count, ref_compute->param_buffer, ref_compute->param_buffer_size, x, y, z, NULL, 0);
 }
 
 void skr_compute_execute_indirect(skr_compute_t* ref_compute, skr_buffer_t* indirect_args) {
 	if (!skr_compute_is_valid(ref_compute) || indirect_args == NULL || indirect_args->buffer == NULL) return;
-	_skr_compute_record(ref_compute, ref_compute->binds, ref_compute->bind_count, ref_compute->param_buffer, ref_compute->param_buffer_size, 0, 0, 0, indirect_args);
+	_skr_compute_record(ref_compute, ref_compute->pipeline, ref_compute->binds, ref_compute->bind_count, ref_compute->param_buffer, ref_compute->param_buffer_size, 0, 0, 0, indirect_args, 0);
 }
 
-void skr_compute_dispatch(const skr_compute_t* compute, const skr_compute_bind_t* binds, uint32_t bind_count, const void* opt_params, uint32_t params_size, uint32_t x, uint32_t y, uint32_t z) {
-	if (!skr_compute_is_valid(compute)) return;
+static void _skr_compute_dispatch(const skr_compute_t* compute, const skr_compute_pipeline_t* opt_pipeline, const skr_compute_bind_t* binds, uint32_t bind_count, bool use_globals, const void* opt_params, uint32_t params_size, uint32_t x, uint32_t y, uint32_t z, const skr_buffer_t* opt_indirect, uint32_t indirect_offset) {
 	const sksc_shader_meta_t* meta = &compute->shader->meta;
 
 	skr_material_bind_t slots[32] = {0};
 	if (compute->bind_count > sizeof(slots) / sizeof(slots[0])) {
-		skr_log(skr_log_critical, "skr_compute_dispatch: shader '%s' has %u binds, above the %u it supports", meta->name, compute->bind_count, (uint32_t)(sizeof(slots) / sizeof(slots[0])));
+		skr_log(skr_log_critical, "Compute dispatch: shader '%s' has %u binds, above the %u it supports", meta->name, compute->bind_count, (uint32_t)(sizeof(slots) / sizeof(slots[0])));
 		return;
 	}
-	_skr_binds_init(meta, false, slots); // stateless, so globals don't apply
+	_skr_binds_init(meta, use_globals, slots);
 	for (uint32_t b = 0; b < bind_count; b++) {
 		for (uint32_t i = 0; i < compute->bind_count; i++) {
 			if (slots[i].bind.slot != binds[b].bind.slot || slots[i].bind.register_type != binds[b].bind.register_type) continue;
@@ -175,8 +244,18 @@ void skr_compute_dispatch(const skr_compute_t* compute, const skr_compute_bind_t
 			params = dst;
 		}
 	}
-	_skr_compute_record(compute, slots, compute->bind_count, params, size, x, y, z, NULL);
+	_skr_compute_record(compute, opt_pipeline ? opt_pipeline : compute->pipeline, slots, compute->bind_count, params, size, x, y, z, opt_indirect, indirect_offset);
 	_skr_free(heap);
+}
+
+void skr_compute_dispatch(const skr_compute_t* compute, const skr_compute_pipeline_t* opt_pipeline, const skr_compute_bind_t* binds, uint32_t bind_count, bool use_globals, const void* opt_params, uint32_t params_size, uint32_t x, uint32_t y, uint32_t z) {
+	if (!skr_compute_is_valid(compute)) return;
+	_skr_compute_dispatch(compute, opt_pipeline, binds, bind_count, use_globals, opt_params, params_size, x, y, z, NULL, 0);
+}
+
+void skr_compute_dispatch_indirect(const skr_compute_t* compute, const skr_compute_pipeline_t* opt_pipeline, const skr_compute_bind_t* binds, uint32_t bind_count, bool use_globals, const void* opt_params, uint32_t params_size, const skr_buffer_t* args, uint32_t args_offset) {
+	if (!skr_compute_is_valid(compute) || !_skr_dispatch_args_fit(args, args_offset)) return;
+	_skr_compute_dispatch(compute, opt_pipeline, binds, bind_count, use_globals, opt_params, params_size, 0, 0, 0, args, args_offset);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

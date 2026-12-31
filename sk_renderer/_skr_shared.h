@@ -22,6 +22,10 @@ void  _skr_free   (void* ptr);
 #define _SKR_SHADER_MAX_BUFFERS 16
 #define _SKR_SHADER_MAX_IMAGES  16
 
+// A compute frees pipelines past the first count, once they're unused for this many frames
+#define _SKR_COMPUTE_PIPELINE_KEEP   16
+#define _SKR_COMPUTE_PIPELINE_FRAMES 4
+
 static inline bool _skr_register_is_buffer(skr_register_ type) {
 	return type == skr_register_constant || type == skr_register_read_buffer || type == skr_register_readwrite;
 }
@@ -45,6 +49,13 @@ static inline bool _skr_indirect_args_fit(uint32_t buffer_size, skr_buffer_type_
 	if ((type & skr_buffer_type_storage) && offset % 4 == 0 && offset + stride * draw_count <= buffer_size) return true;
 
 	skr_log(skr_log_critical, "skr_render_list_add_indirect: args need a storage buffer holding %u draws past a 4-byte aligned offset", draw_count);
+	return false;
+}
+
+static inline bool _skr_dispatch_args_fit(const skr_buffer_t* opt_args, uint32_t offset) {
+	if (skr_buffer_is_valid(opt_args) && (opt_args->type & skr_buffer_type_storage) && offset % 4 == 0 && offset + (uint64_t)sizeof(uint32_t) * 3 <= opt_args->size) return true;
+
+	skr_log(skr_log_critical, "skr_compute_dispatch_indirect: args need a storage buffer holding 3 uint32 group counts past a 4-byte aligned offset");
 	return false;
 }
 

@@ -821,13 +821,17 @@ static void _scene_lifetime_stress_render(scene_t* base, int32_t width, int32_t 
 		scene->total_creates++;
 	}
 
-	// === TEST 15: Pipeline destroyed on a thread while this frame dispatches it ===
+	// === TEST 15: Compute destroyed on a thread while this frame dispatches its pipelines ===
 	if (scene->frame_count % 20 == 15) {
 		skr_compute_t doomed_compute;
 		skr_compute_create(&scene->fill_shader, (skr_compute_info_t){0}, &doomed_compute);
 		skr_compute_set_buffer(&doomed_compute, "output", &scene->fill_buffer);
 		skr_compute_set_param (&doomed_compute, "count", sksc_shader_var_uint, 1, &(uint32_t){FILL_COUNT});
-		skr_compute_execute   (&doomed_compute, (FILL_COUNT + 63) / 64, 1, 1); // 64 = [numthreads] in buffer_fill.hlsl
+		for (uint32_t i = 0; i < 3; i++) {
+			skr_spec_constant_t seed = { .name = "FILL_SEED", .value = i };
+			skr_compute_set_pipeline(&doomed_compute, (skr_compute_info_t){ .spec_constants = &seed, .spec_constant_count = 1 });
+			skr_compute_execute     (&doomed_compute, (FILL_COUNT + 63) / 64, 1, 1); // 64 = [numthreads] in buffer_fill.hlsl
+		}
 		_destroy_on_thread((destroyer_t){ .opt_compute = &doomed_compute, .churn = 10 });
 		scene->compute_destroy_count++;
 		scene->total_creates++;

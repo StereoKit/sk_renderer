@@ -3,8 +3,8 @@
 
 //--wave_size = 32
 
-// Baked into the pipeline at creation; the scene flips it live via
-// skr_compute_set_pipeline to invert the output palette.
+// Baked into the pipeline. The scene inverts the output palette by dispatching
+// with a different skr_compute_get_pipeline.
 [[vk::constant_id(0)]] const bool INVERT_COLOR = false;
 
 float feed;

@@ -18,32 +18,30 @@ typedef struct {
 	skr_shader_t   shader;
 	skr_shader_t   compute_sh;
 	skr_material_t quad_material;
-	skr_compute_t  compute_ping;
-	skr_compute_t  compute_pong;
-	skr_buffer_t   compute_buffer_a;
-	skr_buffer_t   compute_buffer_b;
+	skr_compute_t  compute;
+	skr_bind_t     bind_input;
+	skr_bind_t     bind_output;
+	skr_bind_t     bind_out_tex;
+	skr_buffer_t   sim_buffers[2]; // each step reads one and writes the other
 	skr_tex_t      compute_output;
 
 	int32_t sim_size;
 	int32_t compute_iteration;
 	float   rotation;
 
-	// Flipped once per second and pushed via skr_compute_set_pipeline (see update).
-	bool  invert_color;
+	bool  invert_color; // flips once per second, see update
 	float spec_timer;
 } scene_reaction_diffusion_t;
 
-// Rebuild both compute pipelines with a new INVERT_COLOR spec value; the
-// buffers/textures/params bound at create time persist across the rebuild.
-static void _reaction_diffusion_set_invert(scene_reaction_diffusion_t* scene, bool invert) {
-	skr_spec_constant_t spec = { .name = "INVERT_COLOR", .value = invert ? 1.0 : 0.0 };
-	skr_compute_info_t  info = {
-		.spec_constants      = &spec,
-		.spec_constant_count = 1,
-	};
-	skr_compute_set_pipeline(&scene->compute_ping, info);
-	skr_compute_set_pipeline(&scene->compute_pong, info);
-}
+// Matches the loose uniforms in compute_test.hlsl
+typedef struct {
+	float    feed;
+	float    kill;
+	float    diffuse_a;
+	float    diffuse_b;
+	float    timestep;
+	uint32_t size;
+} reaction_diffusion_params_t;
 
 // Helper function for random hash
 static float _hash_f(int32_t aPosition, uint32_t aSeed) {
@@ -102,8 +100,10 @@ static scene_t* _scene_reaction_diffusion_create(void) {
 
 	// Load compute shader
 	scene->compute_sh = su_shader_load("shaders/compute_test.hlsl.sks", NULL);
-	skr_compute_create(&scene->compute_sh, (skr_compute_info_t){0}, &scene->compute_ping);
-	skr_compute_create(&scene->compute_sh, (skr_compute_info_t){0}, &scene->compute_pong);
+	skr_compute_create(&scene->compute_sh, (skr_compute_info_t){0}, &scene->compute);
+	scene->bind_input   = skr_compute_get_bind(&scene->compute, "input");
+	scene->bind_output  = skr_compute_get_bind(&scene->compute, "output");
+	scene->bind_out_tex = skr_compute_get_bind(&scene->compute, "out_tex");
 
 	// Create compute resources
 	float2* initial_data = malloc(scene->sim_size * scene->sim_size * sizeof(float2));
@@ -115,8 +115,8 @@ static scene_t* _scene_reaction_diffusion_create(void) {
 		}
 	}
 
-	skr_buffer_create(initial_data, scene->sim_size * scene->sim_size, sizeof(float2), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->compute_buffer_a);
-	skr_buffer_create(initial_data, scene->sim_size * scene->sim_size, sizeof(float2), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->compute_buffer_b);
+	for (int32_t i = 0; i < 2; i++)
+		skr_buffer_create(initial_data, scene->sim_size * scene->sim_size, sizeof(float2), skr_buffer_type_storage, skr_use_compute_readwrite, &scene->sim_buffers[i]);
 	free(initial_data);
 
 	skr_tex_sampler_t default_sampler = { .sample = skr_tex_sample_linear, .address = skr_tex_address_clamp };
@@ -124,30 +124,6 @@ static scene_t* _scene_reaction_diffusion_create(void) {
 		skr_tex_flags_readable | skr_tex_flags_compute | skr_tex_flags_uninitialized,
 		default_sampler,
 		(skr_vec3i_t){scene->sim_size, scene->sim_size, 1}, 1, 1, NULL, &scene->compute_output);
-
-	// Set up compute bindings
-	skr_compute_set_buffer(&scene->compute_ping, "input",   &scene->compute_buffer_a);
-	skr_compute_set_buffer(&scene->compute_ping, "output",  &scene->compute_buffer_b);
-	skr_compute_set_tex   (&scene->compute_ping, "out_tex", &scene->compute_output);
-
-	skr_compute_set_buffer(&scene->compute_pong, "input",   &scene->compute_buffer_b);
-	skr_compute_set_buffer(&scene->compute_pong, "output",  &scene->compute_buffer_a);
-	skr_compute_set_tex   (&scene->compute_pong, "out_tex", &scene->compute_output);
-
-	// Set compute parameters using reflection API
-	skr_compute_set_param(&scene->compute_ping, "feed",     sksc_shader_var_float, 1, &(float){0.042f});
-	skr_compute_set_param(&scene->compute_ping, "kill",     sksc_shader_var_float, 1, &(float){0.059f});
-	skr_compute_set_param(&scene->compute_ping, "diffuseA", sksc_shader_var_float, 1, &(float){0.2097f});
-	skr_compute_set_param(&scene->compute_ping, "diffuseB", sksc_shader_var_float, 1, &(float){0.105f});
-	skr_compute_set_param(&scene->compute_ping, "timestep", sksc_shader_var_float, 1, &(float){0.8f});
-	skr_compute_set_param(&scene->compute_ping, "size",     sksc_shader_var_uint,  1, &(uint32_t){scene->sim_size});
-
-	skr_compute_set_param(&scene->compute_pong, "feed",     sksc_shader_var_float, 1, &(float){0.042f});
-	skr_compute_set_param(&scene->compute_pong, "kill",     sksc_shader_var_float, 1, &(float){0.059f});
-	skr_compute_set_param(&scene->compute_pong, "diffuseA", sksc_shader_var_float, 1, &(float){0.2097f});
-	skr_compute_set_param(&scene->compute_pong, "diffuseB", sksc_shader_var_float, 1, &(float){0.105f});
-	skr_compute_set_param(&scene->compute_pong, "timestep", sksc_shader_var_float, 1, &(float){0.8f});
-	skr_compute_set_param(&scene->compute_pong, "size",     sksc_shader_var_uint,  1, &(uint32_t){scene->sim_size});
 
 	// Bind texture to material
 	skr_material_set_tex(&scene->quad_material, "tex", &scene->compute_output);
@@ -160,13 +136,12 @@ static void _scene_reaction_diffusion_destroy(scene_t* base) {
 
 	skr_mesh_destroy(&scene->quad_mesh);
 	skr_material_destroy(&scene->quad_material);
-	skr_compute_destroy(&scene->compute_ping);
-	skr_compute_destroy(&scene->compute_pong);
+	skr_compute_destroy(&scene->compute);
 	skr_shader_destroy(&scene->compute_sh);
 	skr_shader_destroy(&scene->shader);
 	skr_tex_destroy(&scene->compute_output);
-	skr_buffer_destroy(&scene->compute_buffer_a);
-	skr_buffer_destroy(&scene->compute_buffer_b);
+	skr_buffer_destroy(&scene->sim_buffers[0]);
+	skr_buffer_destroy(&scene->sim_buffers[1]);
 
 	free(scene);
 }
@@ -175,18 +150,36 @@ static void _scene_reaction_diffusion_update(scene_t* base, float delta_time) {
 	scene_reaction_diffusion_t* scene = (scene_reaction_diffusion_t*)base;
 	scene->rotation += delta_time;
 
-	// Flip the palette each second to exercise live pipeline rebuilds.
+	// Flip the palette each second to exercise switching pipelines
 	scene->spec_timer += delta_time;
 	if (scene->spec_timer >= 1.0f) {
 		scene->spec_timer  -= 1.0f;
 		scene->invert_color = !scene->invert_color;
-		_reaction_diffusion_set_invert(scene, scene->invert_color);
 	}
 
-	// Execute compute shader
-	for (int c = 0; c < 2; c++) {
-		skr_compute_t* current = (scene->compute_iteration % 2 == 0) ? &scene->compute_ping : &scene->compute_pong;
-		skr_compute_execute(current, scene->sim_size / 8, scene->sim_size / 8, 1);
+	// Each palette builds once, after that this only looks it up
+	skr_spec_constant_t           spec     = { .name = "INVERT_COLOR", .value = scene->invert_color ? 1.0 : 0.0 };
+	const skr_compute_pipeline_t* pipeline = skr_compute_get_pipeline(&scene->compute, (skr_compute_info_t){
+		.spec_constants      = &spec,
+		.spec_constant_count = 1,
+	});
+
+	reaction_diffusion_params_t params = {
+		.feed      = 0.042f,
+		.kill      = 0.059f,
+		.diffuse_a = 0.2097f,
+		.diffuse_b = 0.105f,
+		.timestep  = 0.8f,
+		.size      = (uint32_t)scene->sim_size,
+	};
+	for (int32_t c = 0; c < 2; c++) {
+		int32_t            src     = scene->compute_iteration % 2;
+		skr_compute_bind_t binds[] = {
+			{ .bind = scene->bind_input,   .buffer = &scene->sim_buffers[src]     },
+			{ .bind = scene->bind_output,  .buffer = &scene->sim_buffers[1 - src] },
+			{ .bind = scene->bind_out_tex, .tex    = &scene->compute_output       },
+		};
+		skr_compute_dispatch(&scene->compute, pipeline, binds, 3, false, &params, sizeof(params), scene->sim_size / 8, scene->sim_size / 8, 1);
 		scene->compute_iteration++;
 	}
 }
